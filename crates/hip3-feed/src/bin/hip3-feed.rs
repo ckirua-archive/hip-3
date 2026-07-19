@@ -214,7 +214,9 @@ async fn run_live(
     fanout: FeedEventFanout,
     clickhouse: Option<&ClickHouseWriter>,
 ) -> Result<(), RunError> {
-    let websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+    let mut websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+    websocket_config.request_min_interval = config.ws_request_min_interval;
+    websocket_config.request_burst = config.ws_request_burst;
     let mut reconnect_delay = config.reconnect_backoff.initial;
     let mut refresh = tokio::time::interval(config.metadata_refresh);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -243,13 +245,15 @@ async fn run_live(
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        let requests = desired
+        let global = desired.iter().filter(|key| key.market.is_none()).collect::<Vec<_>>();
+        let market = desired.iter().filter(|key| key.market.is_some()).collect::<Vec<_>>();
+        let global_requests = global
             .iter()
-            .map(encode_subscription_request)
+            .map(|key| encode_subscription_request(key))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Err(error) = runner.run(requests).await {
+        if let Err(error) = runner.run(global_requests).await {
             eprintln!(
-                "hip3-feed: initial websocket subscribe failed: {error}; reconnecting in {:?}",
+                "hip3-feed: initial global subscription failed: {error}; reconnecting in {:?}",
                 reconnect_delay
             );
             runtime.record_reconnect();
@@ -257,7 +261,45 @@ async fn run_live(
             reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
             continue;
         }
-        eprintln!("hip3-feed: subscribed to {} channels", desired.len());
+
+        // Give global channels a receive window before the market subscription
+        // batch. This prevents a large market burst from starving allMids and
+        // allDexsAssetCtxs during connection setup.
+        let global_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = global_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, runner.next()).await {
+                Ok(Ok(Some(LiveWebSocketEvent::Frame(frame)))) => {
+                    process_frame(*frame, runtime, &fanout)?;
+                }
+                Ok(Ok(Some(LiveWebSocketEvent::Ping(_)))) | Ok(Ok(Some(LiveWebSocketEvent::Pong(_)))) => {}
+                Ok(Ok(Some(LiveWebSocketEvent::Close(_)))) | Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        let market_requests = market
+            .iter()
+            .map(|key| encode_subscription_request(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Err(error) = runner.run(market_requests).await {
+            eprintln!(
+                "hip3-feed: initial market subscription failed: {error}; reconnecting in {:?}",
+                reconnect_delay
+            );
+            runtime.record_reconnect();
+            tokio::time::sleep(reconnect_delay).await;
+            reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
+            continue;
+        }
+        eprintln!(
+            "hip3-feed: subscribed to {} channels ({} global, {} market)",
+            desired.len(),
+            global.len(),
+            market.len()
+        );
         reconnect_delay = config.reconnect_backoff.initial;
 
         loop {

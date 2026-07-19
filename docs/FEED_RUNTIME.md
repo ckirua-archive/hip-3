@@ -23,6 +23,8 @@ Load configuration from the process environment with `FeedConfig::from_env()`.
 | `HL_MAX_EVENT_AGE_SECS` | `30` | Maximum accepted event age |
 | `HL_RECONNECT_BACKOFF_MS` | `250` | Initial reconnect delay |
 | `HL_RECONNECT_BACKOFF_MAX_MS` | `30000` | Maximum reconnect delay |
+| `HL_WS_REQUEST_INTERVAL_MS` | `50` | Minimum delay between WebSocket subscribe/unsubscribe requests |
+| `HL_WS_REQUEST_BURST` | `1` | Initial WebSocket request burst per connection |
 | `HL_FEED_LIVE` | `false` | Enable live WebSocket/runtime execution |
 
 | `CLICKHOUSE_HOST` | unset | Enables ClickHouse persistence; host or URL |

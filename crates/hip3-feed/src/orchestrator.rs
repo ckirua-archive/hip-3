@@ -136,8 +136,11 @@ impl OrchestratorConfig {
     }
 
     pub fn from_feed_config(config: &FeedConfig, metrics: FeedMetrics) -> Self {
+        let mut websocket = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+        websocket.request_min_interval = config.ws_request_min_interval;
+        websocket.request_burst = config.ws_request_burst;
         Self {
-            websocket: LiveWebSocketConfig::url(config.feed_ws_url.clone()),
+            websocket,
             reconnect_backoff: config.reconnect_backoff,
             metrics,
         }
