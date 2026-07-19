@@ -160,9 +160,9 @@ pub struct TradePayload {
     pub side: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_u64")]
     pub time: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
     pub hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
     pub tid: Option<String>,
     #[serde(default)]
     pub users: Option<Value>,
@@ -214,9 +214,24 @@ where
 }
 
 fn parse_all_dexs(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError> {
-    // The exchange currently sends an array. Accepting an object with `ctxs` is
-    // intentionally not implicit: malformed recognized payloads must be visible.
-    let entries: Vec<DexAssetCtx> = serde_json::from_value(data).map_err(|error| malformed(channel, error.to_string()))?;
+    let entries = match data {
+        Value::Array(_) => serde_json::from_value::<Vec<DexAssetCtx>>(data)
+            .map_err(|error| malformed(channel, error.to_string()))?,
+        Value::Object(mut object) => {
+            let ctxs = object
+                .remove("ctxs")
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_else(|| object.clone());
+            ctxs.into_iter()
+                .map(|(dex, value)| {
+                    let ctxs = serde_json::from_value::<Vec<AssetContext>>(value)
+                        .map_err(|error| malformed(channel, error.to_string()))?;
+                    Ok(DexAssetCtx { dex: (!dex.is_empty()).then_some(dex), ctxs })
+                })
+                .collect::<Result<Vec<_>, DecodeError>>()?
+        }
+        _ => return Err(malformed(channel, "expected array or object payload")),
+    };
     Ok(DecodedPayload::AllDexsAssetCtxs(AllDexsAssetCtxsPayload { entries, time: None }))
 }
 
@@ -225,6 +240,8 @@ fn parse_trades(channel: &str, data: Value) -> Result<DecodedPayload, DecodeErro
         .map_err(|error| malformed(channel, error.to_string()))?;
     Ok(DecodedPayload::Trades(TradesPayload { trades }))
 }
+
+
 
 fn malformed(channel: &str, reason: impl Into<String>) -> DecodeError {
     DecodeError::Malformed { channel: channel.to_owned(), reason: reason.into() }
@@ -294,5 +311,37 @@ fn wire_string(value: Value) -> Result<String, String> {
         Value::String(value) => Ok(value),
         Value::Number(value) => Ok(value.to_string()),
         _ => Err("expected a JSON string or number".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_frame, DecodedPayload};
+
+    #[test]
+    fn decodes_current_all_dex_context_object_shape() {
+        let frame = decode_frame(
+            r#"{"channel":"allDexsAssetCtxs","data":{"ctxs":{"":[{"markPx":"1.0"}],"xyz":[{"markPx":"2.0"}]}}}"#,
+        )
+        .expect("current allDexsAssetCtxs shape should decode");
+        let DecodedPayload::AllDexsAssetCtxs(payload) = frame.data else {
+            panic!("expected allDexsAssetCtxs payload");
+        };
+        assert_eq!(payload.entries.len(), 2);
+        assert_eq!(payload.entries[0].dex, None);
+        assert_eq!(payload.entries[1].dex.as_deref(), Some("xyz"));
+        assert_eq!(payload.entries[1].ctxs.len(), 1);
+    }
+
+    #[test]
+    fn decodes_numeric_trade_identifier() {
+        let frame = decode_frame(
+            r#"{"channel":"trades","data":[{"coin":"HYPE","px":"100","sz":"1","side":"A","time":1,"tid":1114812386844916}]}"#,
+        )
+        .expect("numeric trade identifier should decode");
+        let DecodedPayload::Trades(payload) = frame.data else {
+            panic!("expected trades payload");
+        };
+        assert_eq!(payload.trades[0].tid.as_deref(), Some("1114812386844916"));
     }
 }
