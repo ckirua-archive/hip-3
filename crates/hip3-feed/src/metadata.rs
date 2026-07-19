@@ -218,15 +218,41 @@ pub fn parse_hip3_meta(value: &Value, dex: &str, dex_index: u32) -> Result<Vec<M
     if dex.trim().is_empty() { return Err(MetadataError::Malformed("HIP-3 DEX identity is empty".into())); }
     let universe = parse_meta_universe(value, &format!("HIP-3 DEX {dex} metaAndAssetCtxs"))?;
     let mut result = Vec::new();
+    let mut seen_coins = BTreeSet::new();
     for (index, item) in universe.iter().enumerate() {
         let object = item.as_object().ok_or_else(|| MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] must be an object")))?;
-        let coin = string_field(object, &["name", "coin"])?;
-        if coin.trim().is_empty() { return Err(MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] has empty coin"))); }
+        let raw_coin = string_field(object, &["name", "coin"])?;
+        let coin = normalize_hip3_coin(raw_coin.as_str(), dex, index)?;
+        if !seen_coins.insert(coin.clone()) {
+            return Err(MetadataError::Malformed(format!("duplicate HIP-3 market identity {dex}:{coin}")));
+        }
         let size = decimals(object, &["szDecimals", "sizeDecimals"])?;
         result.push(MetadataSymbol { key: hip3_types::MarketKey::hip3_perp(dex, coin), dex_index: Some(dex_index), metadata_index: Some(index as u32), spot_universe_index: None, size_decimals: Some(size), price_decimals: optional_decimals(object, &["pxDecimals", "priceDecimals"] )?, tradeable: tradeable(object), delisted: delisted(object) });
     }
     if result.is_empty() { return Err(MetadataError::IncompleteSnapshot(format!("HIP-3 DEX {dex} metadata is empty"))); }
     Ok(result)
+}
+
+fn normalize_hip3_coin(raw_coin: &str, dex: &str, index: usize) -> Result<String, MetadataError> {
+    if raw_coin.trim().is_empty() {
+        return Err(MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] has empty coin")));
+    }
+    let mut parts = raw_coin.split(':');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    if parts.next().is_some() {
+        return Err(MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] coin {raw_coin:?} has multiple DEX separators")));
+    }
+    match second {
+        None => Ok(first.to_owned()),
+        Some(coin) if first.trim().is_empty() || coin.trim().is_empty() => {
+            Err(MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] coin {raw_coin:?} has an empty DEX or coin component")))
+        }
+        Some(_coin) if first != dex => {
+            Err(MetadataError::Malformed(format!("HIP-3 {dex} universe[{index}] coin {raw_coin:?} has DEX prefix {first:?}, expected {dex:?}")))
+        }
+        Some(coin) => Ok(coin.to_owned()),
+    }
 }
  
 struct ParsedSpot {

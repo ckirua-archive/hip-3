@@ -15,11 +15,12 @@ pub struct ProjectionRow {
 ///
 /// Registry snapshots and diffs intentionally produce no typed row.  They are
 /// still retained by the raw `feed_events` persistence path.
-pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
+pub fn project_event(record: &JournalRecord<FeedEvent>, event_id: &str) -> Vec<ProjectionRow> {
     match &record.payload {
         FeedEvent::SymbolsSnapshot { .. } | FeedEvent::SymbolsDiff { .. } => Vec::new(),
         FeedEvent::Mids(update) => vec![row(
             "mids",
+            event_id,
             json!({
                 "received_at_ms": record.received_at_ms,
                 "exchange_ts_ms": update.exchange_ts_ms,
@@ -29,6 +30,7 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
         )],
         FeedEvent::AssetCtx(update) => vec![row(
             "asset_contexts",
+            event_id,
             json!({
                 "received_at_ms": record.received_at_ms,
                 "exchange_ts_ms": update.exchange_ts_ms,
@@ -38,14 +40,15 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
                 "funding": decimal_or_null(update.context.funding),
             }),
         )],
-        FeedEvent::L2BookSnapshot(snapshot) => vec![book_row(record, snapshot)],
-        FeedEvent::L2BookDiff(diff) => vec![book_diff_row(record, diff)],
+        FeedEvent::L2BookSnapshot(snapshot) => vec![book_row(record, snapshot, event_id)],
+        FeedEvent::L2BookDiff(diff) => vec![book_diff_row(record, diff, event_id)],
         FeedEvent::Trades(batch) => batch
             .trades
             .iter()
             .map(|trade| {
                 row(
                     "trades",
+                    event_id,
                     json!({
                         "received_at_ms": record.received_at_ms,
                         "exchange_ts_ms": trade.exchange_ts_ms.or(batch.exchange_ts_ms),
@@ -60,6 +63,7 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
             .collect(),
         FeedEvent::SubscriptionStatus(status) => vec![row(
             "subscription_events",
+            event_id,
             json!({
                 "received_at_ms": record.received_at_ms,
                 "instrument_key": status.key.market.as_ref().map(ToString::to_string).unwrap_or_default(),
@@ -70,6 +74,7 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
         )],
         FeedEvent::WsStatus(status) => vec![row(
             "feed_status",
+            event_id,
             json!({
                 "received_at_ms": record.received_at_ms,
                 "status": ws_status_name(status.status),
@@ -78,6 +83,7 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
         )],
         FeedEvent::Heartbeat(_) => vec![row(
             "feed_status",
+            event_id,
             json!({
                 "received_at_ms": record.received_at_ms,
                 "status": "heartbeat",
@@ -87,7 +93,15 @@ pub fn project_event(record: &JournalRecord<FeedEvent>) -> Vec<ProjectionRow> {
     }
 }
 
-fn row(table: &'static str, value: Value) -> ProjectionRow {
+fn row(table: &'static str, event_id: &str, mut value: Value) -> ProjectionRow {
+    let event_id = if event_id.is_empty() {
+        "event:invalid"
+    } else {
+        event_id
+    };
+    if let Value::Object(object) = &mut value {
+        object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
+    }
     ProjectionRow {
         table,
         row: serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned()),
@@ -98,9 +112,14 @@ fn decimal_or_null(value: Option<hip3_types::Price>) -> Value {
     value.map_or(Value::Null, |value| Value::String(value.to_string()))
 }
 
-fn book_row(record: &JournalRecord<FeedEvent>, snapshot: &L2BookSnapshot) -> ProjectionRow {
+fn book_row(
+    record: &JournalRecord<FeedEvent>,
+    snapshot: &L2BookSnapshot,
+    event_id: &str,
+) -> ProjectionRow {
     row(
         "book_snapshots",
+        event_id,
         json!({
             "received_at_ms": record.received_at_ms,
             "exchange_ts_ms": snapshot.exchange_ts_ms,
@@ -112,9 +131,14 @@ fn book_row(record: &JournalRecord<FeedEvent>, snapshot: &L2BookSnapshot) -> Pro
     )
 }
 
-fn book_diff_row(record: &JournalRecord<FeedEvent>, diff: &L2BookDiff) -> ProjectionRow {
+fn book_diff_row(
+    record: &JournalRecord<FeedEvent>,
+    diff: &L2BookDiff,
+    event_id: &str,
+) -> ProjectionRow {
     row(
         "book_snapshots",
+        event_id,
         json!({
             "received_at_ms": record.received_at_ms,
             "exchange_ts_ms": diff.exchange_ts_ms,
@@ -125,6 +149,7 @@ fn book_diff_row(record: &JournalRecord<FeedEvent>, diff: &L2BookDiff) -> Projec
         }),
     )
 }
+
 
 fn levels_json(levels: &[hip3_types::BookLevel]) -> String {
     serde_json::to_string(levels).unwrap_or_else(|_| "[]".to_owned())
@@ -194,10 +219,11 @@ mod tests {
             mid: Price::new(12345, 2),
             exchange_ts_ms: Some(90),
             received_at_ms: 100,
-        })));
+        })), "event:test");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].table, "mids");
         let value = object(&rows[0]);
+        assert_eq!(value["event_id"], "event:test");
         assert_eq!(value["instrument_key"], "perp:dex:COIN");
         assert_eq!(value["mid"], "123.45");
         assert_eq!(value["exchange_ts_ms"], 90);
@@ -214,7 +240,7 @@ mod tests {
             },
             exchange_ts_ms: None,
             received_at_ms: 100,
-        })));
+        })), "event:test");
         let value = object(&rows[0]);
         assert_eq!(value["mark_price"], "107.35");
         assert!(value["oracle_price"].is_null());
@@ -244,7 +270,7 @@ mod tests {
             ],
             exchange_ts_ms: Some(90),
             received_at_ms: 100,
-        })));
+        })), "event:test");
         assert_eq!(rows.len(), 2);
         assert_eq!(object(&rows[0])["trade_id"], "");
         assert_eq!(object(&rows[0])["exchange_ts_ms"], 90);
@@ -262,7 +288,7 @@ mod tests {
             sequence: None,
             exchange_ts_ms: None,
             received_at_ms: 100,
-        })));
+        })), "event:test");
         let value = object(&rows[0]);
         assert_eq!(value["sequence"], 0);
         assert_eq!(value["bids_json"], "[]");
@@ -274,7 +300,7 @@ mod tests {
             received_at_ms: 100,
             detail: None,
         });
-        let status_value = object(&project_event(&record(status))[0]);
+        let status_value = object(&project_event(&record(status), "event:test")[0]);
         assert_eq!(status_value["instrument_key"], "");
         assert_eq!(status_value["channel"], "allMids");
         assert_eq!(status_value["detail"], "");
@@ -284,7 +310,7 @@ mod tests {
                 status: WsConnectionStatus::Disconnected,
                 received_at_ms: 100,
                 detail: Some("closed".to_owned()),
-            })))[0],
+            })), "event:test")[0],
         );
         assert_eq!(ws_value["status"], "disconnected");
 
@@ -292,7 +318,7 @@ mod tests {
             &project_event(&record(FeedEvent::Heartbeat(Heartbeat {
                 received_at_ms: 100,
                 exchange_ts_ms: Some(90),
-            })))[0],
+            })), "event:test")[0],
         );
         assert_eq!(heartbeat_value["status"], "heartbeat");
     }
@@ -300,10 +326,13 @@ mod tests {
     #[test]
     fn symbols_remain_raw_only() {
         let snapshot = hip3_types::RegistrySnapshot::default();
-        assert!(project_event(&record(FeedEvent::SymbolsSnapshot {
-            snapshot,
-            received_at_ms: 100,
-        }))
+        assert!(project_event(
+            &record(FeedEvent::SymbolsSnapshot {
+                snapshot,
+                received_at_ms: 100,
+            }),
+            "event:test",
+        )
         .is_empty());
     }
 }

@@ -1,6 +1,6 @@
 use hip3_feed::{
-    decode, normalize_frame, FeedRequest, FeedRequestEnvelope, FeedResponse, FeedResponseEnvelope,
-    FeedRuntime, MetadataSnapshot, MetadataSource, NormalizeError, Normalized,
+    decode, normalize_frame, partition_subscriptions, FeedRequest, FeedRequestEnvelope, FeedResponse,
+    FeedResponseEnvelope, FeedRuntime, MetadataSnapshot, MetadataSource, NormalizeError, Normalized,
 };
 use hip3_feed_ws::decode_frame;
 use hip3_journal::{JournalConfig, JournalWriter};
@@ -259,4 +259,20 @@ fn protocol_named_messagepack_round_trips_and_rejects_unsupported_subscription()
         .validate(&registry)
         .expect_err("unsupported DEX subscription must be rejected");
     assert!(matches!(error, hip3_feed::RequestValidationError::UnsupportedMarket(_)));
+}
+
+#[test]
+fn complete_discovery_partitions_exact_channels_into_disjoint_slots() {
+    let desired = hip3_types::SubscriptionState::from_complete_registry(&fixture_snapshot().registry)
+        .desired()
+        .clone();
+    let (global, market) = partition_subscriptions(&desired);
+
+    assert_eq!(desired.len(), 15);
+    assert_eq!(global.len(), 4);
+    assert_eq!(market.len(), 11);
+    assert!(global.iter().all(|key| key.market.is_none()));
+    assert!(market.iter().all(|key| key.market.is_some()));
+    assert!(global.is_disjoint(&market));
+    assert_eq!(global.union(&market).cloned().collect::<std::collections::BTreeSet<_>>(), desired);
 }

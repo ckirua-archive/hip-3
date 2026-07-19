@@ -13,6 +13,26 @@ use tokio::time::{sleep, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use thiserror::Error;
 
+const MAX_PRESERVED_INBOUND_FRAME_BYTES: usize = 16 * 1024;
+const TRUNCATION_SUFFIX: &str = "...[truncated]";
+
+/// Preserve inbound text for diagnostics without allowing an oversized or
+/// malformed frame to consume unbounded memory or split UTF-8.
+fn preserve_inbound_text(text: &str) -> String {
+    if text.len() <= MAX_PRESERVED_INBOUND_FRAME_BYTES {
+        return text.to_owned();
+    }
+    let keep = MAX_PRESERVED_INBOUND_FRAME_BYTES.saturating_sub(TRUNCATION_SUFFIX.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut preserved = String::with_capacity(end + TRUNCATION_SUFFIX.len());
+    preserved.push_str(&text[..end]);
+    preserved.push_str(TRUNCATION_SUFFIX);
+    preserved
+}
+
 pub const MAINNET_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 pub const TESTNET_WS_URL: &str = "wss://api.hyperliquid-testnet.xyz/ws";
 
@@ -150,7 +170,7 @@ impl LiveWebSocket {
         };
         match message.map_err(|error| LiveWebSocketError::Receive(error.to_string()))? {
             Message::Text(text) => {
-                self.last_text = Some(text.to_string());
+                self.last_text = Some(preserve_inbound_text(text.as_ref()));
                 Ok(Some(LiveWebSocketEvent::Frame(Box::new(decode_frame(text.as_ref())?))))
             }
             Message::Ping(payload) => {
@@ -177,6 +197,11 @@ impl LiveWebSocket {
     pub async fn next_frame(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
     pub async fn recv(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
 }
+/// Maximum number of paced writes performed before the orchestrator polls for
+/// an inbound event. A value of one keeps initial subscription traffic from
+/// starving the websocket reader even when the configured burst is larger.
+pub const INITIAL_INTERLEAVE_BATCH_SIZE: usize = 1;
+
 /// Paces the initial and subsequent subscription requests on one connection.
 ///
 /// The first `request_burst` reservations are immediate. Once that initial
@@ -295,6 +320,16 @@ impl LiveWebSocketRunner {
         Ok(())
     }
 
+    /// Reserve the next outbound subscription request without sleeping.
+    ///
+    /// Callers that need to service inbound traffic while pacing should sleep
+    /// for the returned duration while polling [`Self::next`], then send via
+    /// [`LiveWebSocket::send_text`]. The reservation is consumed immediately,
+    /// preserving the same limiter schedule as [`Self::subscribe_requests`].
+    pub fn reserve_subscription_request(&mut self) -> Duration {
+        self.request_limiter.reserve_at(Instant::now())
+    }
+
     pub async fn next(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.websocket.next_event().await }
     pub async fn next_event(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next().await }
     /// Take raw text captured by the most recent receive operation.
@@ -331,6 +366,11 @@ mod tests {
     }
 
     #[test]
+    fn initial_interleave_batch_is_bounded_to_one_write() {
+        assert_eq!(INITIAL_INTERLEAVE_BATCH_SIZE, 1);
+    }
+
+    #[test]
     fn limiter_spaces_reserved_requests_and_recovers_after_idle_time() {
         let start = Instant::now();
         let interval = Duration::from_millis(50);
@@ -348,5 +388,15 @@ mod tests {
         let third_sent_at = second_sent_at + third;
 
         assert_eq!(limiter.reserve_at(third_sent_at + Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn preserves_inbound_frame_with_utf8_safe_bound() {
+        let payload = format!("{}é", "x".repeat(MAX_PRESERVED_INBOUND_FRAME_BYTES));
+        let preserved = preserve_inbound_text(&payload);
+
+        assert!(preserved.len() <= MAX_PRESERVED_INBOUND_FRAME_BYTES);
+        assert!(preserved.ends_with(TRUNCATION_SUFFIX));
+        assert!(std::str::from_utf8(preserved.as_bytes()).is_ok());
     }
 }

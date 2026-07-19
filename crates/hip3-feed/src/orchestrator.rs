@@ -214,7 +214,10 @@ where
         config: &FeedConfig,
         metrics: FeedMetrics,
     ) -> Self {
-        Self::with_options(coordinator, session, LiveWebSocketConfig::url(config.feed_ws_url.clone()), config.reconnect_backoff, metrics)
+        let mut websocket = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+        websocket.request_min_interval = config.ws_request_min_interval;
+        websocket.request_burst = config.ws_request_burst;
+        Self::with_options(coordinator, session, websocket, config.reconnect_backoff, metrics)
     }
     pub fn coordinator_mut(&mut self) -> &mut MetadataRefreshCoordinator<D> { &mut self.coordinator }
     pub fn session(&self) -> &SubscriptionSession<T> { &self.session }

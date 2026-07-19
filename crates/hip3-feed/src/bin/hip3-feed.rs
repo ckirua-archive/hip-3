@@ -7,9 +7,10 @@ use hip3_feed::{
 };
 use hip3_feed_ws::{
     encode_subscription_request, LiveWebSocketConfig, LiveWebSocketEvent, LiveWebSocketRunner,
+    INITIAL_INTERLEAVE_BATCH_SIZE,
 };
 use hip3_types::{FeedChannel, FeedEvent, JournalRecord, MarketKey, SubscriptionKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -267,16 +268,275 @@ enum SlotCommand {
     Stop,
 }
 
+enum SlotEvent {
+    Frame(hip3_feed_ws::DecodedFrame),
+    Refresh(hip3_feed_ws::RefreshReport),
+    Reconnected,
+}
+const MAX_REJECTED_SUBSCRIPTION_RETRIES: u32 = 3;
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug)]
+struct RejectedSubscription {
+    reason: String,
+    attempts: u32,
+    next_retry: tokio::time::Instant,
+}
+
+fn retry_delay(initial: Duration, maximum: Duration, attempt: u32) -> Duration {
+    let initial = initial.max(MIN_RETRY_DELAY);
+    let maximum = maximum.max(initial);
+    (0..attempt.saturating_sub(1)).fold(initial, |delay, _| bounded_backoff(delay, maximum))
+}
+
 async fn send_slot_requests(
     runner: &mut LiveWebSocketRunner,
     keys: impl IntoIterator<Item = SubscriptionKey>,
     subscribe: bool,
-) -> Result<(), hip3_feed_ws::LiveWebSocketError> {
-    let requests = keys.into_iter().map(|key| {
-        if subscribe { encode_subscription_request(&key) }
-        else { hip3_feed_ws::encode_unsubscribe_request(&key) }
+) -> Result<hip3_feed_ws::RefreshReport, hip3_feed_ws::LiveWebSocketError> {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    let requests = keys.iter().map(|key| {
+        if subscribe { encode_subscription_request(key) }
+        else { hip3_feed_ws::encode_unsubscribe_request(key) }
     }).collect::<Result<Vec<_>, _>>().map_err(|error| hip3_feed_ws::LiveWebSocketError::Send(error.to_string()))?;
-    runner.run(requests).await
+    runner.run(requests).await?;
+    Ok(if subscribe {
+        hip3_feed_ws::RefreshReport { subscribed: keys, unsubscribed: Vec::new() }
+    } else {
+        hip3_feed_ws::RefreshReport { subscribed: Vec::new(), unsubscribed: keys }
+    })
+}
+
+type BufferedInbound = (LiveWebSocketEvent, Option<String>);
+
+const MAX_INITIAL_DIAGNOSTIC_CHARS: usize = 512;
+
+fn bounded_initial_diagnostic(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut bounded = chars.by_ref().take(MAX_INITIAL_DIAGNOSTIC_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+fn initial_close_detail(info: &hip3_feed_ws::CloseInfo) -> String {
+    format!(
+        "code={:?} reason={:?}",
+        info.code,
+        info.reason.as_deref().map(bounded_initial_diagnostic)
+    )
+}
+
+fn format_initial_subscription_progress(
+    slot: SlotId,
+    sent: usize,
+    total: usize,
+    inbound_serviced: usize,
+) -> String {
+    format!("{slot:?} initial subscription progress sent={sent}/{total} inbound_serviced={inbound_serviced}")
+}
+
+
+fn initial_subscription_failure_phase(
+    error: &hip3_feed_ws::LiveWebSocketError,
+) -> &'static str {
+    match error {
+        hip3_feed_ws::LiveWebSocketError::Send(_) => "send",
+        hip3_feed_ws::LiveWebSocketError::Closed => "close",
+        _ => "receive",
+    }
+}
+
+struct InitialSubscriptionFailureContext<'a> {
+    slot: SlotId,
+    request_index: usize,
+    request_total: usize,
+    key: &'a SubscriptionKey,
+    phase: &'a str,
+    error: &'a hip3_feed_ws::LiveWebSocketError,
+    raw: Option<&'a str>,
+    close: Option<&'a hip3_feed_ws::CloseInfo>,
+}
+
+fn log_initial_subscription_failure(context: InitialSubscriptionFailureContext<'_>) {
+    let raw = context.raw.map(bounded_initial_diagnostic);
+    let close = context.close.map(initial_close_detail);
+    eprintln!(
+        "hip3-feed: {:?} initial subscription failure phase={} index={}/{} key={:?} error={}; raw={:?} close={:?}",
+        context.slot,
+        context.phase,
+        context.request_index,
+        context.request_total,
+        context.key,
+        context.error,
+        raw,
+        close
+    );
+}
+
+async fn receive_initial_subscription_event(
+    slot: SlotId,
+    request_index: usize,
+    request_total: usize,
+    key: &SubscriptionKey,
+    runner: &mut LiveWebSocketRunner,
+    last_close: &mut Option<hip3_feed_ws::CloseInfo>,
+) -> Result<(LiveWebSocketEvent, Option<String>), hip3_feed_ws::LiveWebSocketError> {
+    let event = match runner.next().await {
+        Ok(Some(event)) => event,
+        Ok(None) => {
+            let raw = runner.take_last_text();
+            let error = hip3_feed_ws::LiveWebSocketError::Receive(
+                "websocket ended while sending initial subscriptions".to_owned(),
+            );
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total,
+                key,
+                phase: "close",
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+        Err(error) => {
+            let raw = runner.take_last_text();
+            let phase = initial_subscription_failure_phase(&error);
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total,
+                key,
+                phase,
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+    };
+    let raw = runner.take_last_text();
+    if let LiveWebSocketEvent::Close(info) = &event {
+        *last_close = Some(info.clone());
+        let error = hip3_feed_ws::LiveWebSocketError::Receive(format!(
+            "websocket closed while sending initial subscriptions: {}",
+            initial_close_detail(info)
+        ));
+        log_initial_subscription_failure(InitialSubscriptionFailureContext {
+            slot,
+            request_index,
+            request_total,
+            key,
+            phase: "close",
+            error: &error,
+            raw: raw.as_deref(),
+            close: Some(info),
+        });
+    }
+    Ok((event, raw))
+}
+
+/// Pace the initial subscription set while giving the peer a chance to send
+/// frames between every request. The reservation is made before waiting, so
+/// this preserves the configured limiter schedule even when inbound traffic
+/// arrives during the wait.
+async fn send_slot_requests_interleaved(
+    slot: SlotId,
+    runner: &mut LiveWebSocketRunner,
+    keys: impl IntoIterator<Item = SubscriptionKey>,
+    subscribe: bool,
+) -> Result<(hip3_feed_ws::RefreshReport, Vec<BufferedInbound>), hip3_feed_ws::LiveWebSocketError> {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    let requests = keys
+        .iter()
+        .map(|key| {
+            if subscribe {
+                encode_subscription_request(key)
+            } else {
+                hip3_feed_ws::encode_unsubscribe_request(key)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| hip3_feed_ws::LiveWebSocketError::Send(error.to_string()))?;
+    let mut inbound = Vec::new();
+    let mut last_close = None;
+    let mut sent_since_poll = 0;
+    let request_count = requests.len();
+    for (index, request) in requests.into_iter().enumerate() {
+        let request_index = index + 1;
+        let key = &keys[index];
+        let deadline = tokio::time::Instant::now() + runner.reserve_subscription_request();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                event = receive_initial_subscription_event(
+                    slot,
+                    request_index,
+                    request_count,
+                    key,
+                    runner,
+                    &mut last_close,
+                ) => match event {
+                    Ok(event) => inbound.push(event),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Err(error) = runner.websocket_mut().send_text(request).await {
+            let raw = runner.take_last_text();
+            let phase = initial_subscription_failure_phase(&error);
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total: request_count,
+                key,
+                phase,
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+        sent_since_poll += 1;
+        if sent_since_poll < INITIAL_INTERLEAVE_BATCH_SIZE {
+            continue;
+        }
+        sent_since_poll = 0;
+
+        // Poll once after each bounded batch even when the limiter permits an
+        // immediate request. This prevents writes from starving the reader.
+        tokio::select! {
+            biased;
+            event = receive_initial_subscription_event(
+                slot,
+                request_index,
+                request_count,
+                key,
+                runner,
+                &mut last_close,
+            ) => match event {
+                Ok(event) => inbound.push(event),
+                Err(error) => return Err(error),
+            },
+            _ = tokio::task::yield_now() => {}
+        }
+        let sent = index + 1;
+        if sent % 32 == 0 || sent == request_count {
+            eprintln!(
+                "hip3-feed: {}",
+                format_initial_subscription_progress(slot, sent, request_count, inbound.len())
+            );
+        }
+    }
+    let report = if subscribe {
+        hip3_feed_ws::RefreshReport { subscribed: keys, unsubscribed: Vec::new() }
+    } else {
+        hip3_feed_ws::RefreshReport { subscribed: Vec::new(), unsubscribed: keys }
+    };
+    Ok((report, inbound))
 }
 
 fn ack_market(raw_coin: &str, active_context: bool) -> Option<MarketKey> {
@@ -340,29 +600,158 @@ fn ack_key(raw: &str) -> Option<SubscriptionKey> {
     }
 }
 
+fn log_inbound_websocket_error(
+    slot: SlotId,
+    error: &hip3_feed_ws::LiveWebSocketError,
+    runner: &mut LiveWebSocketRunner,
+) {
+    let Some(raw) = runner.take_last_text() else {
+        eprintln!("hip3-feed: {slot:?} websocket transport error: {error}; raw inbound frame unavailable");
+        return;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    let channel = value
+        .as_ref()
+        .and_then(|value| value.get("channel"))
+        .and_then(serde_json::Value::as_str);
+    let key = (channel == Some("subscriptionResponse")).then(|| ack_key(&raw)).flatten();
+    eprintln!(
+        "hip3-feed: {slot:?} websocket transport/decode error: {error}; channel={channel:?} key={key:?} raw={raw:?}"
+    );
+}
+
+struct SubscriptionFrameContext<'a> {
+    desired: &'a BTreeSet<SubscriptionKey>,
+    sent: &'a BTreeSet<SubscriptionKey>,
+    acknowledged: &'a mut BTreeSet<SubscriptionKey>,
+    rejected: &'a mut BTreeMap<SubscriptionKey, RejectedSubscription>,
+    rejection_seen: &'a mut bool,
+    reconnect_initial: Duration,
+    reconnect_max: Duration,
+}
+
+fn process_subscription_frame(
+    slot: SlotId,
+    frame: &hip3_feed_ws::DecodedFrame,
+    raw: Option<String>,
+    context: &mut SubscriptionFrameContext<'_>,
+) -> bool {
+    if frame.channel != "subscriptionResponse" {
+        return false;
+    }
+    let Some(raw) = raw else {
+        return false;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    let key = ack_key(&raw);
+    let data = value.as_ref().and_then(|value| value.get("data"));
+    let method = data
+        .and_then(|data| data.get("method"))
+        .and_then(serde_json::Value::as_str);
+    let success = data
+        .and_then(|data| {
+            data.get("success")
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| data.get("ok").and_then(serde_json::Value::as_bool))
+        })
+        .unwrap_or_else(|| {
+            data.and_then(|data| data.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .map(|status| {
+                    !matches!(
+                        status.to_ascii_lowercase().as_str(),
+                        "error" | "rejected" | "failed"
+                    )
+                })
+                .unwrap_or(true)
+        });
+    if !success {
+        let reason = data
+            .and_then(|data| {
+                data.get("error")
+                    .or_else(|| data.get("reason"))
+                    .or_else(|| data.get("status"))
+            })
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            })
+            .unwrap_or_else(|| "subscription rejected".to_owned());
+        eprintln!(
+            "hip3-feed: {slot:?} subscriptionResponse rejected method={} key={:?} reason={} raw={raw}",
+            method.unwrap_or("<missing>"),
+            key,
+            reason
+        );
+        if method == Some("subscribe") {
+            if let Some(key) = key.filter(|key| context.desired.contains(key)) {
+                let attempts = context.rejected.get(&key).map(|state| state.attempts).unwrap_or(1);
+                context.rejected.insert(
+                    key,
+                    RejectedSubscription {
+                        reason,
+                        attempts,
+                        next_retry: tokio::time::Instant::now()
+                            + retry_delay(context.reconnect_initial, context.reconnect_max, attempts),
+                    },
+                );
+                *context.rejection_seen = true;
+                return attempts >= MAX_REJECTED_SUBSCRIPTION_RETRIES;
+            }
+        }
+    } else if let Some(key) = key {
+        if method == Some("subscribe") {
+            context.acknowledged.insert(key.clone());
+            context.rejected.remove(&key);
+            if context.rejected.is_empty() {
+                *context.rejection_seen = false;
+            }
+        } else if method == Some("unsubscribe") && !context.sent.contains(&key) {
+            context.acknowledged.remove(&key);
+        }
+    }
+    false
+}
+
 async fn run_slot(
     slot: SlotId,
     config: LiveWebSocketConfig,
     mut desired: BTreeSet<SubscriptionKey>,
     mut commands: mpsc::Receiver<SlotCommand>,
-    events: mpsc::Sender<hip3_feed_ws::DecodedFrame>,
+    events: mpsc::Sender<SlotEvent>,
     reconnect_initial: Duration,
     reconnect_max: Duration,
 ) {
+    let reconnect_initial = reconnect_initial.max(MIN_RETRY_DELAY);
     let mut reconnect_delay = reconnect_initial;
+    let mut connected_once = false;
     loop {
         let mut runner = loop {
             tokio::select! {
                 result = LiveWebSocketRunner::connect(config.clone()) => {
                     match result {
-                        Ok(runner) => break runner,
+                        Ok(runner) => {
+                            if connected_once && events.send(SlotEvent::Reconnected).await.is_err() {
+                                return;
+                            }
+                            connected_once = true;
+                            break runner;
+                        }
                         Err(error) => {
-                            eprintln!("hip3-feed: {slot:?} websocket connect failed: {error}; retrying in {reconnect_delay:?}");
-                            tokio::select! {
-                                _ = tokio::time::sleep(reconnect_delay) => {},
-                                command = commands.recv() => match command {
-                                    Some(SlotCommand::Desired(next)) => { desired = next; continue; }
-                                    Some(SlotCommand::Stop) | None => return,
+                            eprintln!(
+                                "hip3-feed: {slot:?} websocket connect failed: {error}; retrying in {reconnect_delay:?}"
+                            );
+                            let retry_sleep = tokio::time::sleep(reconnect_delay);
+                            tokio::pin!(retry_sleep);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut retry_sleep => break,
+                                    command = commands.recv() => match command {
+                                        Some(SlotCommand::Desired(next)) => desired = next,
+                                        Some(SlotCommand::Stop) | None => return,
+                                    }
                                 }
                             }
                             reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
@@ -375,30 +764,147 @@ async fn run_slot(
                 }
             }
         };
-        if let Err(error) = send_slot_requests(&mut runner, desired.clone(), true).await {
-            eprintln!("hip3-feed: {slot:?} initial subscription failed: {error}");
-            continue;
-        }
-        reconnect_delay = reconnect_initial;
-        // Track every request emitted on this connection, including requests
-        // still in flight. Removal must not depend on an acknowledgement that
-        // may have been lost during a reconnect.
+
         let mut sent = desired.clone();
         let mut acknowledged = BTreeSet::new();
+        let mut rejected = BTreeMap::<SubscriptionKey, RejectedSubscription>::new();
+        let mut rejection_seen = false;
+        let mut initial_rejection_exhausted = false;
+        match send_slot_requests_interleaved(slot, &mut runner, desired.clone(), true).await {
+            Ok((report, inbound)) => {
+                eprintln!(
+                    "hip3-feed: {slot:?} initial subscription batch sent={} inbound_serviced={}",
+                    report.subscribed.len(),
+                    inbound.len()
+                );
+                if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                    return;
+                }
+                for (event, raw) in inbound {
+                    if let LiveWebSocketEvent::Frame(frame) = event {
+                        let mut context = SubscriptionFrameContext {
+                            desired: &desired,
+                            sent: &sent,
+                            acknowledged: &mut acknowledged,
+                            rejected: &mut rejected,
+                            rejection_seen: &mut rejection_seen,
+                            reconnect_initial,
+                            reconnect_max,
+                        };
+                        initial_rejection_exhausted |=
+                            process_subscription_frame(slot, &frame, raw, &mut context);
+                        if events.send(SlotEvent::Frame(*frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "hip3-feed: {slot:?} initial subscription failed: {error}; retrying in {reconnect_delay:?}"
+                );
+                let retry_sleep = tokio::time::sleep(reconnect_delay);
+                tokio::pin!(retry_sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut retry_sleep => break,
+                        command = commands.recv() => match command {
+                            Some(SlotCommand::Desired(next)) => desired = next,
+                            Some(SlotCommand::Stop) | None => return,
+                        }
+                    }
+                }
+                reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
+                continue;
+            }
+        }
         loop {
+            if initial_rejection_exhausted {
+                break;
+            }
+            // A rejected request is retried on this connection after a bounded
+            // delay. Keeping the socket alive lets all other channels continue
+            // delivering data while the failed channel recovers.
+            let retry_deadline = rejected
+                .values()
+                .map(|state| state.next_retry)
+                .min()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
+            let retry_sleep = tokio::time::sleep_until(retry_deadline);
+            tokio::pin!(retry_sleep);
             tokio::select! {
+                _ = &mut retry_sleep => {
+                    let now = tokio::time::Instant::now();
+                    let retry_keys = rejected
+                        .iter()
+                        .filter(|(_, state)| state.next_retry <= now)
+                        .map(|(key, _)| key.clone())
+                        .collect::<Vec<_>>();
+                    let mut exhausted = false;
+                    for key in retry_keys {
+                        let Some(state) = rejected.get(&key) else { continue };
+                        if state.attempts >= MAX_REJECTED_SUBSCRIPTION_RETRIES {
+                            eprintln!(
+                                "hip3-feed: {slot:?} subscription retry budget exhausted key={key:?} reason={}",
+                                state.reason
+                            );
+                            exhausted = true;
+                            break;
+                        }
+                        let attempt = state.attempts.saturating_add(1);
+                        eprintln!(
+                            "hip3-feed: {slot:?} retrying rejected subscription key={key:?} attempt={attempt}/{MAX_REJECTED_SUBSCRIPTION_RETRIES}"
+                        );
+                        if let Some(state) = rejected.get_mut(&key) {
+                            state.attempts = attempt;
+                            state.next_retry = now + retry_delay(reconnect_initial, reconnect_max, attempt);
+                        }
+                        match send_slot_requests(&mut runner, [key.clone()], true).await {
+                            Ok(report) => {
+                                if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "hip3-feed: {slot:?} rejected subscription retry transport error key={key:?}: {error}"
+                                );
+                                exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if exhausted {
+                        break;
+                    }
+                }
                 command = commands.recv() => match command {
                     Some(SlotCommand::Desired(next)) => {
                         let removed = sent.difference(&next).cloned().collect::<Vec<_>>();
                         let added = next.difference(&sent).cloned().collect::<Vec<_>>();
-                        if send_slot_requests(&mut runner, removed, false).await.is_err()
-                            || send_slot_requests(&mut runner, added.clone(), true).await.is_err() {
-                            break;
+                        desired = next.clone();
+                        rejected.retain(|key, _| next.contains(key));
+                        let mut report = hip3_feed_ws::RefreshReport::default();
+                        match send_slot_requests(&mut runner, removed, false).await {
+                            Ok(part) => report.unsubscribed.extend(part.unsubscribed),
+                            Err(error) => {
+                                eprintln!("hip3-feed: {slot:?} unsubscribe update failed: {error}");
+                                break;
+                            }
+                        }
+                        match send_slot_requests(&mut runner, added.clone(), true).await {
+                            Ok(part) => report.subscribed.extend(part.subscribed),
+                            Err(error) => {
+                                eprintln!("hip3-feed: {slot:?} subscribe update failed: {error}");
+                                break;
+                            }
                         }
                         sent.retain(|key| next.contains(key));
                         sent.extend(added);
                         acknowledged.retain(|key| next.contains(key));
-                        desired = next;
+                        if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                            return;
+                        }
                     }
                     Some(SlotCommand::Stop) | None => {
                         let _ = runner.websocket_mut().close().await;
@@ -407,38 +913,65 @@ async fn run_slot(
                 },
                 inbound = runner.next() => match inbound {
                     Ok(Some(LiveWebSocketEvent::Frame(frame))) => {
-                        if frame.channel == "subscriptionResponse" {
-                            if let Some(raw) = runner.take_last_text() {
-                                let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
-                                let key = ack_key(&raw);
-                                let data = value.as_ref().and_then(|value| value.get("data"));
-                                let success = data.and_then(|data| data.get("success").and_then(serde_json::Value::as_bool)
-                                    .or_else(|| data.get("ok").and_then(serde_json::Value::as_bool))).unwrap_or(true);
-                                if success {
-                                    if let Some(key) = key {
-                                        let method = data.and_then(|data| data.get("method")).and_then(serde_json::Value::as_str);
-                                        if method == Some("subscribe") { acknowledged.insert(key); }
-                                        else if method == Some("unsubscribe") && !sent.contains(&key) {
-                                            acknowledged.remove(&key);
-                                        }
-                                    }
-                                }
-                            }
-                        } else if events.send(*frame).await.is_err() {
+                        let raw = (frame.channel == "subscriptionResponse")
+                            .then(|| runner.take_last_text())
+                            .flatten();
+                        let mut context = SubscriptionFrameContext {
+                            desired: &desired,
+                            sent: &sent,
+                            acknowledged: &mut acknowledged,
+                            rejected: &mut rejected,
+                            rejection_seen: &mut rejection_seen,
+                            reconnect_initial,
+                            reconnect_max,
+                        };
+                        let exhausted = process_subscription_frame(slot, &frame, raw, &mut context);
+                        if !rejection_seen {
+                            reconnect_delay = reconnect_initial;
+                        }
+                        if events.send(SlotEvent::Frame(*frame)).await.is_err() {
                             return;
+                        }
+                        if exhausted {
+                            eprintln!(
+                                "hip3-feed: {slot:?} escalating rejected subscription to reconnect after {MAX_REJECTED_SUBSCRIPTION_RETRIES} attempts"
+                            );
+                            break;
                         }
                     }
                     Ok(Some(LiveWebSocketEvent::Ping(_))) | Ok(Some(LiveWebSocketEvent::Pong(_))) => {}
-                    Ok(Some(LiveWebSocketEvent::Close(_))) | Ok(None) | Err(_) => break,
+                    Ok(Some(LiveWebSocketEvent::Close(info))) => {
+                        eprintln!(
+                            "hip3-feed: {slot:?} websocket closed code={:?} reason={:?}",
+                            info.code, info.reason
+                        );
+                        break;
+                    }
+                    Ok(None) => {
+                        eprintln!("hip3-feed: {slot:?} websocket ended without CloseInfo");
+                        break;
+                    }
+                    Err(error) => {
+                        log_inbound_websocket_error(slot, &error, &mut runner);
+                        break;
+                    }
                 }
             }
         }
+
+        if !rejection_seen {
+            reconnect_delay = reconnect_initial;
+        }
         eprintln!("hip3-feed: {slot:?} websocket disconnected; reconnecting independently");
-        tokio::select! {
-            _ = tokio::time::sleep(reconnect_delay) => {},
-            command = commands.recv() => match command {
-                Some(SlotCommand::Desired(next)) => { desired = next; continue; }
-                Some(SlotCommand::Stop) | None => return,
+        let retry_sleep = tokio::time::sleep(reconnect_delay);
+        tokio::pin!(retry_sleep);
+        loop {
+            tokio::select! {
+                _ = &mut retry_sleep => break,
+                command = commands.recv() => match command {
+                    Some(SlotCommand::Desired(next)) => desired = next,
+                    Some(SlotCommand::Stop) | None => return,
+                }
             }
         }
         reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
@@ -493,9 +1026,13 @@ async fn run_live(
                     eprintln!("hip3-feed: shutdown signal received");
                     break;
                 }
-                frame = events_rx.recv() => {
-                    let Some(frame) = frame else { break };
-                    process_frame(frame, runtime, &fanout)?;
+                event = events_rx.recv() => {
+                    let Some(event) = event else { break };
+                    match event {
+                        SlotEvent::Frame(frame) => process_frame(frame, runtime, &fanout)?,
+                        SlotEvent::Refresh(report) => runtime.record_subscription_refresh(report),
+                        SlotEvent::Reconnected => runtime.record_reconnect(),
+                    }
                 }
                 _ = refresh.tick() => {
                     let before = runtime.core().desired_subscriptions().clone();
@@ -597,4 +1134,17 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod initial_subscription_diagnostics_tests {
+    use super::{format_initial_subscription_progress, SlotId};
+
+    #[test]
+    fn progress_format_is_deterministic() {
+        assert_eq!(
+            format_initial_subscription_progress(SlotId::Market, 32, 97, 4),
+            "Market initial subscription progress sent=32/97 inbound_serviced=4"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+use crate::decode::canonicalize_subscription;
 use crate::error::{SessionError, TransportError};
 use hip3_types::{FeedChannel, MarketKey, SymbolRegistry, SubscriptionKey, SubscriptionState};
 use serde::Deserialize;
@@ -64,6 +65,10 @@ pub struct SubscriptionSession<T> {
     state: SubscriptionState,
     in_flight_subscribe: BTreeSet<SubscriptionKey>,
     in_flight_unsubscribe: BTreeSet<SubscriptionKey>,
+    /// Keys whose subscribe request was sent but were removed before the
+    /// exchange acknowledged them. They still need an unsubscribe on this
+    /// connection so a late server-side subscribe cannot leave stale state.
+    removed_in_flight: BTreeSet<SubscriptionKey>,
     rejected: BTreeMap<SubscriptionKey, String>,
 }
 
@@ -73,28 +78,67 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
         Self::with_state(transport, SubscriptionState::from_complete_registry(registry))
     }
     pub fn with_state(transport: T, state: SubscriptionState) -> Self {
-        Self { transport, state, in_flight_subscribe: BTreeSet::new(), in_flight_unsubscribe: BTreeSet::new(), rejected: BTreeMap::new() }
+        Self {
+            transport,
+            state,
+            in_flight_subscribe: BTreeSet::new(),
+            in_flight_unsubscribe: BTreeSet::new(),
+            removed_in_flight: BTreeSet::new(),
+            rejected: BTreeMap::new(),
+        }
     }
     pub fn transport(&self) -> &T { &self.transport }
     pub fn transport_mut(&mut self) -> &mut T { &mut self.transport }
     pub fn state(&self) -> &SubscriptionState { &self.state }
     pub fn desired(&self) -> &BTreeSet<SubscriptionKey> { self.state.desired() }
     pub fn acknowledged(&self) -> &BTreeSet<SubscriptionKey> { self.state.acknowledged() }
-    pub fn pending(&self) -> BTreeSet<SubscriptionKey> { self.state.pending() }
+    pub fn pending(&self) -> BTreeSet<SubscriptionKey> {
+        self.state
+            .pending()
+            .into_iter()
+            .chain(self.removed_in_flight.iter().cloned())
+            .collect()
+    }
     pub fn missing_acknowledgements(&self) -> BTreeSet<SubscriptionKey> { self.state.missing_acknowledgements() }
     pub fn missing(&self) -> BTreeSet<SubscriptionKey> { self.missing_acknowledgements() }
-    pub fn pending_subscriptions(&self) -> BTreeSet<SubscriptionKey> { self.state.pending_subscribe().iter().cloned().collect() }
-    pub fn pending_unsubscriptions(&self) -> BTreeSet<SubscriptionKey> { self.state.pending_unsubscribe().iter().cloned().collect() }
+    pub fn pending_subscriptions(&self) -> BTreeSet<SubscriptionKey> {
+        self.state.pending_subscribe().iter().cloned().collect()
+    }
+    pub fn pending_unsubscriptions(&self) -> BTreeSet<SubscriptionKey> {
+        self.state
+            .pending_unsubscribe()
+            .iter()
+            .chain(self.removed_in_flight.iter())
+            .cloned()
+            .collect()
+    }
     pub fn rejected(&self) -> &BTreeMap<SubscriptionKey, String> { &self.rejected }
-    pub fn rejected_keys(&self) -> BTreeSet<SubscriptionKey> { self.rejected.keys().cloned().collect() }
-    pub fn rejected_reason(&self, key: &SubscriptionKey) -> Option<&str> { self.rejected.get(key).map(String::as_str) }
-
+    pub fn rejected_keys(&self) -> BTreeSet<SubscriptionKey> {
+        self.rejected.keys().cloned().collect()
+    }
+    pub fn rejected_reason(&self, key: &SubscriptionKey) -> Option<&str> {
+        self.rejected.get(key).map(String::as_str)
+    }
+    pub fn initial_full_subscribe(&mut self) -> Result<RefreshReport, SessionError> {
+        self.refresh()
+    }
     pub fn reconcile(&mut self, registry: &SymbolRegistry) {
+        let previous_desired = self.state.desired().clone();
         self.state.reconcile(registry);
+        let desired = self.state.desired().clone();
+
+        // `SubscriptionState` only derives unsubscribe deltas from
+        // acknowledged keys. A request can be in flight before its
+        // acknowledgement arrives, so explicitly retain that identity for a
+        // compensating unsubscribe when metadata removes it.
+        for key in previous_desired.difference(&desired) {
+            if self.in_flight_subscribe.remove(key) {
+                self.removed_in_flight.insert(key.clone());
+            }
+        }
+        self.removed_in_flight.retain(|key| !desired.contains(key));
         self.prune_tracking();
     }
-    pub fn initial_full_subscribe(&mut self) -> Result<RefreshReport, SessionError> { self.refresh() }
-
     pub fn refresh(&mut self) -> Result<RefreshReport, SessionError> {
         let mut report = RefreshReport::default();
         let subscribe = self.state.subscribe_delta().into_iter().filter(|key| {
@@ -104,9 +148,13 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
             self.send(key.clone(), true)?;
             report.subscribed.push(key);
         }
-        let unsubscribe = self.state.unsubscribe_delta().into_iter().filter(|key| {
-            !self.in_flight_unsubscribe.contains(key)
-        }).collect::<Vec<_>>();
+
+        let mut unsubscribe = self.state.unsubscribe_delta();
+        unsubscribe.extend(self.removed_in_flight.iter().cloned());
+        let unsubscribe = unsubscribe
+            .into_iter()
+            .filter(|key| !self.in_flight_unsubscribe.contains(key))
+            .collect::<Vec<_>>();
         for key in unsubscribe {
             self.send(key.clone(), false)?;
             report.unsubscribed.push(key);
@@ -119,6 +167,7 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
         self.state.on_disconnect();
         self.in_flight_subscribe.clear();
         self.in_flight_unsubscribe.clear();
+        self.removed_in_flight.clear();
         self.rejected.clear();
     }
     pub fn prepare_resubscribe(&mut self) { self.prepare_reconnect(); }
@@ -143,8 +192,9 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
         let response: SubscriptionResponse = serde_json::from_value(data.clone())?;
         let Some(method) = response.method.as_deref() else { return Ok(SessionEvent::Ignored); };
         let Some(subscription) = response.subscription.as_ref() else { return Ok(SessionEvent::Ignored); };
-        let Some(key) = decode_subscription(subscription) else { return Ok(SessionEvent::Ignored); };
+        let Ok(subscription) = canonicalize_subscription(subscription.clone()) else { return Ok(SessionEvent::Ignored); };
         let rejected = response.success == Some(false) || response.ok == Some(false) || response.status.as_deref().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "error" | "rejected" | "failed"));
+        let Some(key) = decode_subscription(&subscription) else { return Ok(SessionEvent::Ignored); };
         if rejected {
             let reason = response.error.as_ref().map(value_reason).or_else(|| response.status.clone()).unwrap_or_else(|| "subscription rejected".to_owned());
             if method == "subscribe" {
@@ -171,6 +221,7 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
             "unsubscribe" => {
                 if !self.in_flight_unsubscribe.contains(&key) { return Ok(SessionEvent::Ignored); }
                 self.in_flight_unsubscribe.remove(&key);
+                self.removed_in_flight.remove(&key);
                 self.state.mark_unsubscribed([key.clone()]);
                 Ok(SessionEvent::Unsubscribed(key))
             }
@@ -187,7 +238,10 @@ impl<T: SubscriptionTransport> SubscriptionSession<T> {
     }
     fn prune_tracking(&mut self) {
         self.in_flight_subscribe.retain(|key| self.state.pending_subscribe().contains(key));
-        self.in_flight_unsubscribe.retain(|key| self.state.pending_unsubscribe().contains(key));
+        self.in_flight_unsubscribe.retain(|key| {
+            self.state.pending_unsubscribe().contains(key) || self.removed_in_flight.contains(key)
+        });
+        self.removed_in_flight.retain(|key| !self.state.desired().contains(key));
         self.rejected.retain(|key, _| self.state.desired().contains(key));
     }
 }
@@ -219,12 +273,14 @@ fn encode_subscription(key: &SubscriptionKey) -> Result<Value, String> {
             if !market.is_primary_perp() && !market.is_hip3() {
                 return Err("activeAssetCtx requires an active perpetual market".to_owned());
             }
-            Ok(json!({ "type": "activeAssetCtx", "coin": market.canonical_name() }))
+            let coin = if market.is_hip3() { market.canonical_name() } else { market.coin.clone() };
+            Ok(json!({ "type": "activeAssetCtx", "coin": coin }))
         }
         (Some(market), FeedChannel::L2Book) | (Some(market), FeedChannel::Trades) => {
             market.validate().map_err(|e| e.to_string())?;
             let channel = if matches!(key.channel, FeedChannel::L2Book) { "l2Book" } else { "trades" };
-            Ok(json!({ "type": channel, "coin": market.canonical_name() }))
+            let coin = if market.is_hip3() { market.canonical_name() } else { market.coin.clone() };
+            Ok(json!({ "type": channel, "coin": coin }))
         }
         _ => Err("market scope does not match channel".to_owned()),
     }
@@ -276,3 +332,61 @@ fn decode_market_name(coin: &str, active_context: bool) -> Option<MarketKey> {
 }
 
 fn value_reason(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hip3_types::MetadataSymbol;
+
+    fn registry(include_hip3: bool) -> SymbolRegistry {
+        let mut symbols = vec![
+            MetadataSymbol::hype_perp(0, 2),
+            MetadataSymbol::spot("@107", 107, 2),
+        ];
+        if include_hip3 {
+            symbols.push(MetadataSymbol::hip3_perp("test", "ABC", 1, 1, 2));
+        }
+        SymbolRegistry::from_metadata(symbols).expect("valid test registry")
+    }
+
+    #[test]
+    fn removed_in_flight_subscription_emits_compensating_unsubscribe() {
+        let old = registry(true);
+        let next = registry(false);
+        let key = SubscriptionKey::market(MarketKey::hip3_perp("test", "ABC"), FeedChannel::Trades);
+        let mut session = SubscriptionSession::from_registry(MockTransport::new(), &old);
+
+        session.refresh().expect("initial requests");
+        session.reconcile(&next);
+        let report = session.refresh().expect("removal request");
+
+        assert!(report.unsubscribed.contains(&key));
+        assert!(session.transport().messages().iter().any(|message| {
+            let Ok(message) = serde_json::from_str::<Value>(message) else {
+                return false;
+            };
+            message == json!({
+                "method": "unsubscribe",
+                "subscription": {
+                    "type": "trades",
+                    "coin": "test:ABC",
+                },
+            })
+        }));
+    }
+
+    #[test]
+    fn rejected_subscription_can_be_retried_without_stale_in_flight_state() {
+        let registry = registry(false);
+        let key = SubscriptionKey::global(FeedChannel::AllMids { dex: None });
+        let mut session = SubscriptionSession::from_registry(MockTransport::new(), &registry);
+        session.refresh().expect("initial requests");
+
+        let rejected = r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"allMids"},"success":false,"error":"temporarily unavailable"}}"#;
+        assert!(matches!(session.handle_message(rejected), Ok(SessionEvent::Rejected { key: ref rejected_key, .. }) if rejected_key == &key));
+        assert!(session.retry_rejected(&key));
+        let report = session.refresh().expect("retry request");
+        assert!(report.subscribed.contains(&key));
+        assert!(session.pending_subscriptions().contains(&key));
+    }
+}

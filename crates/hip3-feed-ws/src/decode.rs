@@ -5,8 +5,9 @@
 //! floating point numbers.  Numeric JSON values are accepted as well (and rendered
 //! back to their JSON lexical representation) to make test and proxy feeds useful.
 
+use hip3_types::MarketKey;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -190,7 +191,7 @@ pub fn decode_frame(text: &str) -> Result<DecodedFrame, DecodeError> {
         .to_owned();
     let data = object.get("data").cloned().ok_or_else(|| malformed(&channel, "missing data"))?;
     let payload = match channel.as_str() {
-        "subscriptionResponse" => parse::<SubscriptionResponse>(&channel, data),
+        "subscriptionResponse" => parse_subscription_response(&channel, data),
         "allMids" => parse::<AllMidsPayload>(&channel, data),
         "allDexsAssetCtxs" => parse_all_dexs(&channel, data),
         "l2Book" => parse::<L2BookPayload>(&channel, data),
@@ -203,6 +204,151 @@ pub fn decode_frame(text: &str) -> Result<DecodedFrame, DecodeError> {
 
 /// Alias useful to runtimes that call websocket payloads messages.
 pub fn decode_message(text: &str) -> Result<DecodedFrame, DecodeError> { decode_frame(text) }
+
+fn parse_subscription_response(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError> {
+    let mut response = serde_json::from_value::<SubscriptionResponse>(data)
+        .map_err(|error| malformed(channel, error.to_string()))?;
+    if let Some(subscription) = response.subscription.take() {
+        response.subscription = Some(canonicalize_subscription(subscription).map_err(|reason| malformed(channel, reason))?);
+    }
+    Ok(DecodedPayload::SubscriptionResponse(response))
+}
+
+/// Validate and reduce the echoed subscription to the canonical wire shape.
+///
+/// Hyperliquid may add `dex` to market acknowledgements, including a null value
+/// for the global/default DEX.  `l2Book` acknowledgements also echo the optional
+/// `nSigFigs`, `mantissa`, and `fast` subscription fields.  The normalizer
+/// intentionally rejects unknown fields, so accepted additive fields are checked
+/// here and then removed after their identity has been verified.
+pub(crate) fn canonicalize_subscription(value: Value) -> Result<Value, String> {
+    let mut object = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "subscription is not an object".to_owned())?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "subscription has no type".to_owned())?
+        .to_owned();
+    match kind.as_str() {
+        "allMids" => {
+            reject_unknown_fields(&object, &["type", "dex"], "allMids")?;
+            match object.remove("dex") {
+                None | Some(Value::Null) => Ok(json_object([("type", Value::String(kind))])),
+                Some(Value::String(dex)) if valid_dex(&dex) => Ok(json_object([
+                    ("type", Value::String(kind)),
+                    ("dex", Value::String(dex)),
+                ])),
+                Some(_) => Err("allMids DEX is malformed".to_owned()),
+            }
+        }
+        "allDexsAssetCtxs" => {
+            reject_unknown_fields(&object, &["type"], "allDexsAssetCtxs")?;
+            Ok(json_object([("type", Value::String(kind))]))
+        }
+        "activeAssetCtx" | "l2Book" | "trades" => {
+            let allowed = if kind == "l2Book" {
+                &["type", "coin", "dex", "nSigFigs", "mantissa", "fast"][..]
+            } else {
+                &["type", "coin", "dex"][..]
+            };
+            reject_unknown_fields(&object, allowed, "market")?;
+            if kind == "l2Book" {
+                validate_l2book_options(&mut object)?;
+            }
+            let coin = object
+                .get("coin")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "subscription market has no coin".to_owned())?
+                .to_owned();
+            let dex = match object.remove("dex") {
+                None => None,
+                Some(Value::Null) => {
+                    if coin.contains(':') {
+                        return Err("subscription market DEX conflicts with coin".to_owned());
+                    }
+                    None
+                }
+                Some(Value::String(dex)) if valid_dex(&dex) => Some(dex),
+                Some(_) => return Err("subscription market DEX is malformed".to_owned()),
+            };
+            let canonical_coin = canonicalize_market_coin(&coin, dex.as_deref(), kind == "activeAssetCtx")?;
+            Ok(json_object([
+                ("type", Value::String(kind)),
+                ("coin", Value::String(canonical_coin)),
+            ]))
+        }
+        _ => Err(format!("unknown subscription type {kind:?}")),
+    }
+}
+fn validate_l2book_options(object: &mut Map<String, Value>) -> Result<(), String> {
+    for field in ["nSigFigs", "mantissa"] {
+        if let Some(value) = object.remove(field) {
+            if !value.is_null() && !value.is_number() {
+                return Err(format!("l2Book {field} must be a nullable number"));
+            }
+        }
+    }
+    if let Some(value) = object.remove("fast") {
+        if !value.is_boolean() {
+            return Err("l2Book fast must be a boolean".to_owned());
+        }
+    }
+    Ok(())
+}
+
+
+fn reject_unknown_fields(object: &Map<String, Value>, allowed: &[&str], kind: &str) -> Result<(), String> {
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("{kind} subscription has unexpected fields"));
+    }
+    Ok(())
+}
+
+fn valid_dex(dex: &str) -> bool {
+    !dex.trim().is_empty() && dex == dex.trim() && !dex.chars().any(char::is_whitespace) && !dex.contains(':')
+}
+
+fn canonicalize_market_coin(coin: &str, dex: Option<&str>, active_context: bool) -> Result<String, String> {
+    let canonical = match (coin.split_once(':'), dex) {
+        (Some((coin_dex, _)), Some(dex)) if coin_dex != dex => {
+            return Err("subscription market DEX conflicts with coin".to_owned());
+        }
+        (Some(_), _) => coin.to_owned(),
+        (None, Some(dex)) => format!("{dex}:{coin}"),
+        (None, None) => coin.to_owned(),
+    };
+    validate_market_coin(&canonical, active_context)?;
+    Ok(canonical)
+}
+
+fn validate_market_coin(coin: &str, active_context: bool) -> Result<(), String> {
+    if coin.trim() != coin || coin.is_empty() || coin.chars().any(char::is_whitespace) {
+        return Err("subscription market identity is malformed".to_owned());
+    }
+    let market = match coin.split_once(':') {
+        Some((dex, name)) if valid_dex(dex) && !name.is_empty() && !name.contains(':') => {
+            MarketKey::hip3_perp(dex.to_owned(), name.to_owned())
+        }
+        Some(_) => return Err("subscription market identity is ambiguous".to_owned()),
+        None if !active_context && coin.starts_with('@') => MarketKey::spot(coin.to_owned()),
+        None if !coin.starts_with('@') => MarketKey::primary_perp(coin.to_owned()),
+        None => return Err("spot identity is not valid for activeAssetCtx".to_owned()),
+    };
+    if active_context && !market.is_primary_perp() && !market.is_hip3() {
+        return Err("activeAssetCtx requires a perpetual market".to_owned());
+    }
+    market.validate().map_err(|error| error.to_string())?;
+    if market.canonical_name() != coin {
+        return Err("subscription market identity is not canonical".to_owned());
+    }
+    Ok(())
+}
+
+fn json_object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+}
 
 fn parse<T>(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError>
 where
@@ -276,6 +422,7 @@ fn parse_trades(channel: &str, data: Value) -> Result<DecodedPayload, DecodeErro
 fn malformed(channel: &str, reason: impl Into<String>) -> DecodeError {
     DecodeError::Malformed { channel: channel.to_owned(), reason: reason.into() }
 }
+
 
 impl From<SubscriptionResponse> for DecodedPayload { fn from(value: SubscriptionResponse) -> Self { Self::SubscriptionResponse(value) } }
 impl From<AllMidsPayload> for DecodedPayload { fn from(value: AllMidsPayload) -> Self { Self::AllMids(value) } }
@@ -386,5 +533,86 @@ mod tests {
             panic!("expected trades payload");
         };
         assert_eq!(payload.trades[0].tid.as_deref(), Some("1114812386844916"));
+    }
+
+    #[test]
+    fn decodes_market_ack_with_consistent_dex_addition() {
+        let frame = decode_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"xyz:BTC","dex":"xyz"}}}"#,
+        )
+        .expect("market acknowledgement should decode");
+        let DecodedPayload::SubscriptionResponse(response) = frame.data else {
+            panic!("expected subscription response");
+        };
+        assert_eq!(response.subscription, Some(serde_json::json!({ "type": "l2Book", "coin": "xyz:BTC" })));
+    }
+
+    #[test]
+    fn decodes_hyna_based_ack_with_official_separate_dex() {
+        for channel in ["activeAssetCtx", "l2Book", "trades"] {
+            let frame = serde_json::json!({
+                "channel": "subscriptionResponse",
+                "data": {
+                    "method": "subscribe",
+                    "subscription": { "type": channel, "coin": "BASED", "dex": "hyna" }
+                }
+            });
+            let decoded = decode_frame(&frame.to_string()).expect("HIP-3 acknowledgement should decode");
+            let DecodedPayload::SubscriptionResponse(response) = decoded.data else {
+                panic!("expected subscription response");
+            };
+            assert_eq!(
+                response.subscription,
+                Some(serde_json::json!({ "type": channel, "coin": "hyna:BASED" }))
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_captured_hype_l2book_ack_with_official_options() {
+        let frame = decode_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"HYPE","nSigFigs":null,"mantissa":null,"fast":false}}}"#,
+        )
+        .expect("captured HYPE l2Book acknowledgement should decode");
+        let DecodedPayload::SubscriptionResponse(response) = frame.data else {
+            panic!("expected subscription response");
+        };
+        assert_eq!(response.subscription, Some(serde_json::json!({ "type": "l2Book", "coin": "HYPE" })));
+        let numeric = decode_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"HYPE","nSigFigs":5,"mantissa":2.5,"fast":true}}}"#,
+        )
+        .expect("numeric l2Book options should decode");
+        let DecodedPayload::SubscriptionResponse(response) = numeric.data else {
+            panic!("expected subscription response");
+        };
+        assert_eq!(response.subscription, Some(serde_json::json!({ "type": "l2Book", "coin": "HYPE" })));
+    }
+
+    #[test]
+    fn rejects_malformed_l2book_options_and_unknown_fields() {
+        for subscription in [
+            serde_json::json!({ "type": "l2Book", "coin": "HYPE", "nSigFigs": "5" }),
+            serde_json::json!({ "type": "l2Book", "coin": "HYPE", "mantissa": true }),
+            serde_json::json!({ "type": "l2Book", "coin": "HYPE", "fast": 0 }),
+            serde_json::json!({ "type": "l2Book", "coin": "HYPE", "extra": false }),
+        ] {
+            let frame = serde_json::json!({
+                "channel": "subscriptionResponse",
+                "data": { "method": "subscribe", "subscription": subscription },
+            });
+            assert!(
+                decode_frame(&frame.to_string()).is_err(),
+                "malformed acknowledgement should be rejected: {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_market_ack_dex() {
+        let error = decode_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"xyz:BTC","dex":"other"}}}"#,
+        )
+        .expect_err("conflicting market identity must be rejected");
+        assert!(error.to_string().contains("DEX conflicts with coin"));
     }
 }

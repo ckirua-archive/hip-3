@@ -2,18 +2,17 @@
 
 use hip3_types::{AssetId, FeedEvent, JournalRecord, MetadataSymbol, RegistrySnapshot};
 use hip3_journal::{JournalCursor, JournalReplay, StreamId};
+use reqwest::{Client, Url};
 use serde::Deserialize;
-use serde_json::Value;
-use std::hash::{Hash, Hasher};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-use reqwest::Client;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -24,6 +23,15 @@ use projection::{project_event, ProjectionRow};
 
 pub const DEFAULT_DATABASE: &str = "hyperliquid";
 const TABLE: &str = "feed_events";
+const EVENT_ID_TABLES: [&str; 7] = [
+    "feed_events",
+    "mids",
+    "asset_contexts",
+    "trades",
+    "book_snapshots",
+    "subscription_events",
+    "feed_status",
+];
 const DEFAULT_BATCH_SIZE: usize = 256;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -66,6 +74,57 @@ pub enum ClickHouseConfigError {
     InvalidSetting(&'static str, &'static str),
 }
 
+/// Parse a ClickHouse HTTP endpoint from a host, host:port, or full URL.
+///
+/// An explicit port in `host` always wins over the configured default port.
+/// This keeps `CLICKHOUSE_HOST=http://127.0.0.1:8123` from becoming
+/// `http://127.0.0.1:8123:8123`.
+pub fn parse_clickhouse_endpoint(
+    host: &str,
+    port: u16,
+) -> Result<String, ClickHouseConfigError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(ClickHouseConfigError::InvalidSetting(
+            "CLICKHOUSE_HOST",
+            "must not be empty",
+        ));
+    }
+    let candidate = if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_owned()
+    } else {
+        format!("http://{host}")
+    };
+    let mut endpoint = Url::parse(&candidate).map_err(|_| {
+        ClickHouseConfigError::InvalidSetting(
+            "CLICKHOUSE_HOST",
+            "must be a host, host:port, or HTTP(S) URL",
+        )
+    })?;
+    if endpoint.scheme() != "http" && endpoint.scheme() != "https" || endpoint.host_str().is_none()
+    {
+        return Err(ClickHouseConfigError::InvalidSetting(
+            "CLICKHOUSE_HOST",
+            "must use HTTP or HTTPS and include a host",
+        ));
+    }
+    if endpoint.query().is_some() || endpoint.fragment().is_some() {
+        return Err(ClickHouseConfigError::InvalidSetting(
+            "CLICKHOUSE_HOST",
+            "must not contain a query or fragment",
+        ));
+    }
+    if endpoint.port().is_none() {
+        endpoint.set_port(Some(port)).map_err(|_| {
+            ClickHouseConfigError::InvalidSetting("CLICKHOUSE_PORT", "is not valid for this host")
+        })?;
+    }
+    if endpoint.path().is_empty() {
+        endpoint.set_path("/");
+    }
+    Ok(endpoint.to_string())
+}
+
 impl ClickHouseConfig {
     pub fn from_env() -> Result<Option<Self>, ClickHouseConfigError> {
         let Some(host) = env::var_os("CLICKHOUSE_HOST") else {
@@ -75,6 +134,8 @@ impl ClickHouseConfig {
             .unwrap_or_else(|_| "8123".to_owned())
             .parse()
             .map_err(ClickHouseConfigError::InvalidPort)?;
+        let host = host.to_string_lossy().trim().to_owned();
+        parse_clickhouse_endpoint(&host, port)?;
         let user = env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "default".to_owned());
         let password = env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
         let database =
@@ -96,7 +157,7 @@ impl ClickHouseConfig {
             DEFAULT_FLUSH_INTERVAL.as_millis() as usize,
         )?;
         Ok(Some(Self {
-            host: host.to_string_lossy().trim_end_matches('/').to_owned(),
+            host,
             port,
             user,
             password,
@@ -109,14 +170,10 @@ impl ClickHouseConfig {
 
     fn base_url(&self) -> String {
         let http_port = if self.port == 9000 { 8123 } else { self.port };
-        if self.host.starts_with("http://") || self.host.starts_with("https://") {
-            format!("{}:{}/", self.host, http_port)
-        } else {
-            format!("http://{}:{}/", self.host, http_port)
-        }
+        parse_clickhouse_endpoint(&self.host, http_port)
+            .unwrap_or_else(|_| self.host.clone())
     }
 }
-
 fn positive_env(name: &'static str, default: usize) -> Result<usize, ClickHouseConfigError> {
     let value = env::var(name)
         .ok()
@@ -197,8 +254,16 @@ struct QueuedRow {
     row: String,
 }
 
+struct QueuedEvent {
+    event_id: String,
+    rows: Vec<QueuedRow>,
+    stream: String,
+    payload: String,
+}
+
+
 pub struct ClickHouseWriter {
-    tx: mpsc::Sender<QueuedRow>,
+    tx: mpsc::Sender<QueuedEvent>,
     shutdown: Arc<Notify>,
     task: Option<JoinHandle<()>>,
     stats: Arc<SharedStats>,
@@ -217,6 +282,16 @@ impl ClickHouseWriter {
             .filter(|statement| !statement.is_empty())
         {
             execute(&client, &config, statement).await?;
+        }
+        // `CREATE TABLE IF NOT EXISTS` does not migrate tables created by an
+        // older schema.  The event identity is required on every event table,
+        // so make that column available before JSONEachRow inserts.
+        for table in EVENT_ID_TABLES {
+            let statement = format!(
+                "ALTER TABLE `{}`.`{}` ADD COLUMN IF NOT EXISTS `event_id` String DEFAULT ''",
+                config.database, table
+            );
+            execute(&client, &config, &statement).await?;
         }
 
         let (tx, rx) = mpsc::channel(config.queue_capacity);
@@ -280,7 +355,14 @@ impl ClickHouseWriter {
                 .unwrap_or_else(|_| "{}".to_owned())
             })
             .collect::<Vec<_>>();
-        insert_rows(&self.client, &self.config, "instruments", &rows).await
+        insert_with_retry(
+            &self.client,
+            &self.config,
+            "instruments",
+            &rows,
+            &self.stats,
+        )
+        .await
     }
 
     pub async fn sync_instruments_from_metadata(
@@ -295,7 +377,14 @@ impl ClickHouseWriter {
                 Ok(serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_owned()))
             })
             .collect::<Result<Vec<_>, ClickHouseError>>()?;
-        insert_rows(&self.client, &self.config, "instruments", &rows).await
+        insert_with_retry(
+            &self.client,
+            &self.config,
+            "instruments",
+            &rows,
+            &self.stats,
+        )
+        .await
     }
     pub async fn shutdown(mut self) -> Result<ClickHouseStats, ClickHouseError> {
         let stats = Arc::clone(&self.stats);
@@ -317,40 +406,39 @@ impl ClickHouseWriter {
             Ok(row) => row,
             Err(_) => return false,
         };
-        let projections = project_event(&record);
-        let row_count = projections.len().saturating_add(1);
-        let mut permits = match self.tx.try_reserve_many(row_count) {
-            Ok(permits) => permits,
-            Err(mpsc::error::TrySendError::Full(())) => {
+        let mut rows = vec![QueuedRow {
+            table: TABLE,
+            row: raw,
+        }];
+        rows.extend(
+            project_event(&record, &event_id)
+                .into_iter()
+                .map(|ProjectionRow { table, row }| QueuedRow { table, row }),
+        );
+        let row_count = rows.len();
+        let event = QueuedEvent {
+            event_id: event_id.clone(),
+            rows,
+            stream: record.source.stream_name().to_owned(),
+            payload: serde_json::to_string(&record.payload)
+                .unwrap_or_else(|_| "null".to_owned()),
+        };
+        match self.tx.try_send(event) {
+            Ok(()) => {
+                self.stats
+                    .enqueued
+                    .fetch_add(row_count as u64, Ordering::Relaxed);
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 self.stats
                     .dropped
                     .fetch_add(row_count as u64, Ordering::Relaxed);
-                return false;
+                false
             }
-            Err(mpsc::error::TrySendError::Closed(())) => return false,
-        };
-        permits
-            .next()
-            .expect("reserved raw feed event row")
-            .send(QueuedRow {
-                table: TABLE,
-                row: raw,
-            });
-        for ProjectionRow { table, row } in projections {
-            permits
-                .next()
-                .expect("reserved projection row")
-                .send(QueuedRow {
-                    table,
-                    row: row_with_event_id(row, &event_id),
-                });
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
-        self.stats
-            .enqueued
-            .fetch_add(row_count as u64, Ordering::Relaxed);
-        true
     }
-    /// Replay all complete journal frames for one stream, retaining only a
     /// bounded batch in memory and acknowledging each frame durably.
     pub async fn replay_journal(
         &self,
@@ -415,7 +503,13 @@ impl ClickHouseWriter {
                         &dead,
                     )
                     .await?;
-                    store_checkpoint(&self.client, &self.config, &next_checkpoint).await?;
+                    store_checkpoint(
+                        &self.client,
+                        &self.config,
+                        &self.stats,
+                        &next_checkpoint,
+                    )
+                    .await?;
                     self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
                     self.stats
                         .checkpoints_advanced
@@ -425,16 +519,18 @@ impl ClickHouseWriter {
                     continue;
                 }
             };
-            let event_id = frame.event_id.clone();
+            let event_id = if frame.event_id.is_empty() {
+                frame.cursor.event_id()
+            } else {
+                frame.event_id.clone()
+            };
             let raw = serde_json::to_string(&EventRow::from_record_with_id(&record, event_id.clone()))
                 .map_err(|error| ClickHouseError::ReplayDecode(error.to_string()))?;
-            let projections = project_event(&record);
+            let projections = project_event(&record, &event_id);
             let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
             grouped.entry(TABLE).or_default().push(raw);
             for ProjectionRow { table, row } in projections {
-                grouped.entry(table)
-                    .or_default()
-                    .push(row_with_event_id(row, &event_id));
+                grouped.entry(table).or_default().push(row);
             }
             let mut inserted = true;
             let mut inserted_rows = 0u64;
@@ -479,7 +575,13 @@ impl ClickHouseWriter {
             }
             // Both successful insertion and durable dead-lettering are safe
             // acknowledgement points. Never move this before either operation.
-            store_checkpoint(&self.client, &self.config, &next_checkpoint).await?;
+            store_checkpoint(
+                &self.client,
+                &self.config,
+                &self.stats,
+                &next_checkpoint,
+            )
+            .await?;
             self.stats
                 .checkpoints_advanced
                 .fetch_add(1, Ordering::Relaxed);
@@ -565,7 +667,7 @@ struct EventRow {
     payload: String,
 }
 
-fn event_id_for_record(record: &JournalRecord<FeedEvent>) -> String {
+pub fn event_id_for_record(record: &JournalRecord<FeedEvent>) -> String {
     let payload = serde_json::to_string(&record.payload).unwrap_or_default();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     record.source.hash(&mut hasher);
@@ -579,11 +681,16 @@ fn event_id_for_record(record: &JournalRecord<FeedEvent>) -> String {
     )
 }
 
-fn row_with_event_id(row: String, event_id: &str) -> String {
+pub fn row_with_event_id(row: String, event_id: &str) -> String {
+    let event_id = if event_id.is_empty() {
+        "event:invalid"
+    } else {
+        event_id
+    };
     let Ok(mut value) = serde_json::from_str::<Value>(&row) else {
         return row;
     };
-    if let Value::Object(ref mut object) = value {
+    if let Value::Object(object) = &mut value {
         object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
         serde_json::to_string(&value).unwrap_or(row)
     } else {
@@ -618,11 +725,15 @@ fn dead_letter_row(
     error: String,
 ) -> DeadLetterRow {
     DeadLetterRow {
-        event_id: frame.event_id.clone(),
         stream: frame.cursor.stream.stream_name().to_owned(),
         day: frame.cursor.day,
         offset: frame.cursor.offset,
         error,
+        event_id: if frame.event_id.is_empty() {
+            frame.cursor.event_id()
+        } else {
+            frame.event_id.clone()
+        },
         payload: frame
             .payload
             .iter()
@@ -664,18 +775,25 @@ impl EventRow {
 
 }
 
+fn query_request(
+    client: &Client,
+    config: &ClickHouseConfig,
+    query: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(config.base_url())
+        .query(&[("query", query)])
+        .basic_auth(&config.user, Some(&config.password))
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .body(Vec::<u8>::new())
+}
+
 async fn execute(
     client: &Client,
     config: &ClickHouseConfig,
     query: &str,
 ) -> Result<(), ClickHouseError> {
-    let response = client
-        .post(config.base_url())
-        .query(&[("query", query)])
-        .basic_auth(&config.user, Some(&config.password))
-        .header(reqwest::header::CONTENT_LENGTH, "0")
-        .send()
-        .await?;
+    let response = query_request(client, config, query).send().await?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -717,13 +835,34 @@ async fn insert_rows(
     }
 }
 
-fn retryable(error: &ClickHouseError) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetryOutcome {
+    Retry,
+    Exhausted,
+    Permanent,
+}
+
+pub fn retryable(error: &ClickHouseError) -> bool {
     match error {
         ClickHouseError::Http(_) => true,
         ClickHouseError::Server { status, .. } => {
             status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
         }
         _ => false,
+    }
+}
+
+pub fn retry_outcome(
+    error: &ClickHouseError,
+    attempt: usize,
+    max_attempts: usize,
+) -> RetryOutcome {
+    if !retryable(error) {
+        RetryOutcome::Permanent
+    } else if attempt < max_attempts.max(1) {
+        RetryOutcome::Retry
+    } else {
+        RetryOutcome::Exhausted
     }
 }
 
@@ -739,11 +878,13 @@ async fn insert_with_retry(
         attempt += 1;
         match insert_rows(client, config, table, rows).await {
             Ok(()) => return Ok(()),
-            Err(error) if attempt < REPLAY_MAX_ATTEMPTS && retryable(&error) => {
-                stats.retried.fetch_add(rows.len() as u64, Ordering::Relaxed);
-                tokio::time::sleep(REPLAY_RETRY_DELAY).await;
-            }
-            Err(error) => return Err(error),
+            Err(error) => match retry_outcome(&error, attempt, REPLAY_MAX_ATTEMPTS) {
+                RetryOutcome::Retry => {
+                    stats.retried.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                    tokio::time::sleep(REPLAY_RETRY_DELAY).await;
+                }
+                RetryOutcome::Exhausted | RetryOutcome::Permanent => return Err(error),
+            },
         }
     }
 }
@@ -777,12 +918,7 @@ async fn load_checkpoint(
         config.database,
         stream.stream_name()
     );
-    let response = client
-        .post(config.base_url())
-        .query(&[("query", query)])
-        .basic_auth(&config.user, Some(&config.password))
-        .send()
-        .await?;
+    let response = query_request(client, config, &query).send().await?;
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
@@ -806,42 +942,50 @@ async fn load_checkpoint(
 async fn store_checkpoint(
     client: &Client,
     config: &ClickHouseConfig,
+    stats: &SharedStats,
     checkpoint: &ReplayCheckpoint,
 ) -> Result<(), ClickHouseError> {
     let row = serde_json::to_string(checkpoint)
         .map_err(|error| ClickHouseError::ReplayCheckpoint(error.to_string()))?;
-    insert_rows(client, config, "journal_checkpoints", &[row]).await
+    insert_with_retry(
+        client,
+        config,
+        "journal_checkpoints",
+        &[row],
+        stats,
+    )
+    .await
 }
 
 async fn run_writer(
     client: Client,
     config: ClickHouseConfig,
-    mut rx: mpsc::Receiver<QueuedRow>,
+    mut rx: mpsc::Receiver<QueuedEvent>,
     shutdown: Arc<Notify>,
     stats: Arc<SharedStats>,
 ) {
-    let mut rows = Vec::with_capacity(config.batch_size);
+    let mut events = Vec::with_capacity(config.batch_size);
     let mut ticker = tokio::time::interval(config.flush_interval);
     loop {
         tokio::select! {
             value = rx.recv() => match value {
-                Some(row) => {
-                    rows.push(row);
-                    if rows.len() >= config.batch_size {
-                        flush(&client, &config, &mut rows, &stats).await;
+                Some(event) => {
+                    events.push(event);
+                    if events.len() >= config.batch_size {
+                        flush(&client, &config, &mut events, &stats).await;
                     }
                 }
                 None => {
-                    flush(&client, &config, &mut rows, &stats).await;
+                    flush(&client, &config, &mut events, &stats).await;
                     break;
                 }
             },
-            _ = ticker.tick() => flush(&client, &config, &mut rows, &stats).await,
+            _ = ticker.tick() => flush(&client, &config, &mut events, &stats).await,
             _ = shutdown.notified() => {
-                while let Some(row) = rx.recv().await {
-                    rows.push(row);
+                while let Some(event) = rx.recv().await {
+                    events.push(event);
                 }
-                flush(&client, &config, &mut rows, &stats).await;
+                flush(&client, &config, &mut events, &stats).await;
                 break;
             }
         }
@@ -851,34 +995,59 @@ async fn run_writer(
 async fn flush(
     client: &Client,
     config: &ClickHouseConfig,
-    rows: &mut Vec<QueuedRow>,
+    events: &mut Vec<QueuedEvent>,
     stats: &SharedStats,
 ) {
-    if rows.is_empty() {
-        return;
-    }
-    let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
-    for QueuedRow { table, row } in rows.drain(..) {
-        grouped.entry(table).or_default().push(row);
-    }
-    for (table, table_rows) in grouped {
-        for batch in table_rows.chunks(config.batch_size) {
-            match insert_rows(client, config, table, batch).await {
-                Ok(()) => {
-                    stats
-                        .written
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                }
+    for event in events.drain(..) {
+        let row_count = event.rows.len() as u64;
+        let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
+        for QueuedRow { table, row } in event.rows {
+            grouped.entry(table).or_default().push(row);
+        }
+        let mut written = 0u64;
+        let mut failure = None;
+        for (table, rows) in &grouped {
+            match insert_with_retry(client, config, table, rows, stats).await {
+                Ok(()) => written += rows.len() as u64,
                 Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        table,
-                        rows = batch.len(),
-                        "ClickHouse batch insert failed"
-                    );
-                    stats
-                        .failed
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        match failure {
+            None => {
+                stats.written.fetch_add(written, Ordering::Relaxed);
+            }
+            Some(error) => {
+                tracing::error!(
+                    error = %error,
+                    event_id = %event.event_id,
+                    rows = row_count,
+                    "ClickHouse event insert failed"
+                );
+                stats.failed.fetch_add(row_count, Ordering::Relaxed);
+                let dead = DeadLetterRow {
+                    event_id: event.event_id,
+                    stream: event.stream,
+                    day: 0,
+                    offset: 0,
+                    error: error.to_string(),
+                    payload: event.payload,
+                    failed_at_ms: now_ms(),
+                };
+                match insert_dead_letter_with_retry(client, config, stats, &dead).await {
+                    Ok(()) => {
+                        stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(dead_error) => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(
+                            error = %dead_error,
+                            event_id = %dead.event_id,
+                            "ClickHouse live event dead-letter insert failed"
+                        );
+                    }
                 }
             }
         }
@@ -888,7 +1057,7 @@ async fn flush(
 #[cfg(test)]
 mod tests {
     use super::{
-        event_id_for_record, next_cursor, row_with_event_id, ClickHouseConfig, ClickHouseError,
+        event_id_for_record, next_cursor, now_ms, row_with_event_id, ClickHouseConfig, ClickHouseError,
         ClickHouseWriter, EventRow,
     };
     use hip3_journal::{JournalCursor, StreamId};
@@ -897,6 +1066,86 @@ mod tests {
         TradeBatch, TradeSide,
     };
     use reqwest::Client;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn endpoint_parser_accepts_host_port_and_url_without_duplication() {
+        assert_eq!(
+            super::parse_clickhouse_endpoint("localhost", 8123).expect("host"),
+            "http://localhost:8123/"
+        );
+        assert_eq!(
+            super::parse_clickhouse_endpoint("localhost:9000", 8123).expect("host:port"),
+            "http://localhost:9000/"
+        );
+        assert_eq!(
+            super::parse_clickhouse_endpoint("http://localhost:8123", 8123).expect("url"),
+            "http://localhost:8123/"
+        );
+        assert_eq!(
+            super::parse_clickhouse_endpoint("https://localhost:9443/clickhouse", 8123)
+                .expect("url path"),
+            "https://localhost:9443/clickhouse"
+        );
+    }
+
+    #[test]
+    fn query_request_has_fixed_length_empty_body() {
+        let config = ClickHouseConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 8123,
+            user: "default".to_owned(),
+            password: String::new(),
+            database: "hyperliquid".to_owned(),
+            queue_capacity: 1,
+            batch_size: 1,
+            flush_interval: std::time::Duration::from_millis(1),
+        };
+        let request = super::query_request(&Client::new(), &config, "SELECT 1")
+            .build()
+            .expect("query request");
+        assert_eq!(request.url().query(), Some("query=SELECT+1"));
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some("0")
+        );
+        assert!(request
+            .headers()
+            .get(reqwest::header::TRANSFER_ENCODING)
+            .is_none());
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("known request body");
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn retry_outcome_distinguishes_transient_and_permanent_failures() {
+        let transient = ClickHouseError::Server {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            body: String::new(),
+        };
+        assert_eq!(
+            super::retry_outcome(&transient, 1, 3),
+            super::RetryOutcome::Retry
+        );
+        assert_eq!(
+            super::retry_outcome(&transient, 3, 3),
+            super::RetryOutcome::Exhausted
+        );
+        let permanent = ClickHouseError::Server {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            body: String::new(),
+        };
+        assert_eq!(
+            super::retry_outcome(&permanent, 1, 3),
+            super::RetryOutcome::Permanent
+        );
+    }
 
     #[test]
     fn event_row_preserves_queryable_market_columns_payload_and_identity() {
@@ -940,7 +1189,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&row).expect("valid JSON");
         assert_eq!(value["event_id"], "feed-mids:1");
     }
-
     #[test]
     fn schema_contains_registry_and_typed_market_tables() {
         let schema = include_str!("../schema.sql");
@@ -962,28 +1210,39 @@ mod tests {
         assert!(schema.contains("ReplacingMergeTree(observed_at_ms)"));
         assert!(schema.contains("PARTITION BY toDate(toDateTime(received_at_ms / 1000))"));
     }
-    async fn count_rows(
+    async fn unique_event_ids(
         client: &Client,
         config: &ClickHouseConfig,
         table: &str,
-    ) -> Result<u64, ClickHouseError> {
-        let query = format!("SELECT count() FROM `{}`.`{}`", config.database, table);
-        let response = client
-            .post(config.base_url())
-            .query(&[("query", query)])
-            .basic_auth(&config.user, Some(&config.password))
-            .header(reqwest::header::CONTENT_LENGTH, "0")
-            .send()
-            .await?;
+    ) -> Result<BTreeSet<String>, ClickHouseError> {
+        let query = format!(
+            "SELECT DISTINCT event_id FROM `{}`.`{}` WHERE event_id != '' FORMAT JSONEachRow",
+            config.database, table
+        );
+        let response = super::query_request(client, config, &query).send().await?;
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
             return Err(ClickHouseError::Server { status, body });
         }
-        body.trim().parse().map_err(|_| ClickHouseError::Server {
-            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            body,
-        })
+        body.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("event_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .filter(|event_id| !event_id.is_empty())
+                    .ok_or_else(|| ClickHouseError::ReplayCheckpoint(
+                        format!("invalid event_id response for {table}: {line}"),
+                    ))
+            })
+            .collect()
+
     }
 
     #[tokio::test]
@@ -998,80 +1257,76 @@ mod tests {
         let writer = ClickHouseWriter::connect(config.clone())
             .await
             .unwrap_or_else(|_| panic!("ClickHouse writer connection failed"));
-        let client = Client::new();
-        let mids_before = count_rows(&client, &config, "mids")
-            .await
-            .unwrap_or_else(|_| panic!("failed to query mids count"));
-        let trades_before = count_rows(&client, &config, "trades")
-            .await
-            .unwrap_or_else(|_| panic!("failed to query trades count"));
-
+        let base_ms = now_ms();
         let market = MarketKey::hype_perp();
-        assert!(writer.try_enqueue(JournalRecord::new(
-            1_700_000_000_001,
-            Some(1_700_000_000_000),
+        let mids_record = JournalRecord::new(
+            base_ms,
+            Some(base_ms.saturating_sub(1)),
             JournalSource::Mids,
             Some(market.clone()),
             FeedEvent::Mids(MidsUpdate {
                 market: market.clone(),
                 mid: Price::new(12345, 2),
-                exchange_ts_ms: Some(1_700_000_000_000),
-                received_at_ms: 1_700_000_000_001,
+                exchange_ts_ms: Some(base_ms.saturating_sub(1)),
+                received_at_ms: base_ms,
             }),
-        )));
-        assert!(writer.try_enqueue(JournalRecord::new(
-            1_700_000_000_002,
-            Some(1_700_000_000_001),
+        );
+        let trades_record = JournalRecord::new(
+            base_ms.saturating_add(1),
+            Some(base_ms),
             JournalSource::Trades,
             Some(market.clone()),
             FeedEvent::Trades(TradeBatch {
                 market,
                 trades: vec![Trade {
-                    trade_id: Some("clickhouse-writer-smoke".to_owned()),
+                    trade_id: Some(format!("clickhouse-writer-smoke-{base_ms}")),
                     price: Price::new(12346, 2),
                     size: Quantity::new(1, 1),
                     side: TradeSide::Buy,
-                    exchange_ts_ms: Some(1_700_000_000_001),
+                    exchange_ts_ms: Some(base_ms),
                 }],
-                exchange_ts_ms: Some(1_700_000_000_001),
-                received_at_ms: 1_700_000_000_002,
+                exchange_ts_ms: Some(base_ms),
+                received_at_ms: base_ms.saturating_add(1),
             }),
-        )));
+        );
+        let mids_event_id = event_id_for_record(&mids_record);
+        let trades_event_id = event_id_for_record(&trades_record);
+        assert!(!mids_event_id.is_empty());
+        assert!(!trades_event_id.is_empty());
+        assert_ne!(mids_event_id, trades_event_id);
+        assert!(writer.try_enqueue(mids_record));
+        assert!(writer.try_enqueue(trades_record));
 
         let stats = writer
             .shutdown()
             .await
             .unwrap_or_else(|_| panic!("ClickHouse writer shutdown failed"));
+        assert_eq!(stats.enqueued, 4, "raw and typed rows must be queued: {stats:?}");
+        assert_eq!(stats.written, 4, "raw and typed rows must be written: {stats:?}");
+        assert_eq!(stats.failed, 0, "smoke rows must not fail: {stats:?}");
+        assert_eq!(stats.dropped, 0, "smoke rows must not be dropped: {stats:?}");
 
-        let mids_after = count_rows(&client, &config, "mids")
+        let client = Client::new();
+        let feed_event_ids = unique_event_ids(&client, &config, "feed_events")
             .await
-            .unwrap_or_else(|_| panic!("failed to query mids count after flush"));
-        let trades_after = count_rows(&client, &config, "trades")
+            .unwrap_or_else(|_| panic!("failed to query feed event IDs"));
+        let mids_event_ids = unique_event_ids(&client, &config, "mids")
             .await
-            .unwrap_or_else(|_| panic!("failed to query trades count after flush"));
+            .unwrap_or_else(|_| panic!("failed to query mids event IDs"));
+        let trades_event_ids = unique_event_ids(&client, &config, "trades")
+            .await
+            .unwrap_or_else(|_| panic!("failed to query trades event IDs"));
         assert!(
-            mids_after >= mids_before.saturating_add(1),
-            "mids count did not increase: mids_before={}, mids_after={}, trades_before={}, trades_after={}, enqueued={}, written={}, failed={}, dropped={}",
-            mids_before,
-            mids_after,
-            trades_before,
-            trades_after,
-            stats.enqueued,
-            stats.written,
-            stats.failed,
-            stats.dropped
+            feed_event_ids.contains(&mids_event_id) && feed_event_ids.contains(&trades_event_id),
+            "raw rows missing from configured database: expected ({mids_event_id}, {trades_event_id}), got {feed_event_ids:?}"
         );
         assert!(
-            trades_after >= trades_before.saturating_add(1),
-            "trades count did not increase: mids_before={}, mids_after={}, trades_before={}, trades_after={}, enqueued={}, written={}, failed={}, dropped={}",
-            mids_before,
-            mids_after,
-            trades_before,
-            trades_after,
-            stats.enqueued,
-            stats.written,
-            stats.failed,
-            stats.dropped
+            mids_event_ids.contains(&mids_event_id),
+            "mids row missing from configured database: expected {mids_event_id}, got {mids_event_ids:?}"
+        );
+        assert!(
+            trades_event_ids.contains(&trades_event_id),
+            "trades row missing from configured database: expected {trades_event_id}, got {trades_event_ids:?}"
         );
     }
 }
