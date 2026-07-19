@@ -18,10 +18,14 @@ fn fixture_snapshot() -> MetadataSnapshot {
         MetadataSymbol::hip3_perp("xyz", "BTC", 0, 0, 3),
         MetadataSymbol::hip3_perp("flx", "ETH", 1, 0, 3),
     ];
+    let mut database_symbols = symbols.clone();
+    database_symbols.push(MetadataSymbol::primary_perp("BTC", 1, 3));
+    database_symbols.push(MetadataSymbol::spot("@200", 200, 2));
     let registry = SymbolRegistry::complete_universe(symbols.clone()).expect("complete fixture registry");
     MetadataSnapshot {
         registry,
         symbols,
+        database_symbols,
         source: MetadataSource {
             perp_dexs: json!([{ "name": "xyz" }, { "name": "flx" }]),
             primary_meta_and_asset_ctxs: json!([]),
@@ -50,6 +54,7 @@ fn ingest_json(runtime: &mut FeedRuntime, json_text: &str, received_at_ms: u64) 
 #[test]
 fn normalize_runtime_core_and_queue_update_complete_fixture() {
     let snapshot = fixture_snapshot();
+    assert!(snapshot.database_symbols.len() > snapshot.symbols.len());
     let registry = snapshot.registry.clone();
     let queue = hip3_journal::JournalQueue::new(16);
     let mut runtime = FeedRuntime::new(snapshot)

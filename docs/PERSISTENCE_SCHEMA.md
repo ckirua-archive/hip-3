@@ -10,6 +10,8 @@ The database is `hyperliquid`. The schema is bootstrapped by `hip3-clickhouse` f
 - `subscription_events` and `feed_status` retain operational state.
 - Market event tables are partitioned by event day and have bounded TTLs. `instruments` has no TTL.
 
+ 
+The feed subscription registry remains intentionally narrow for runtime fan-out (HYPE perpetual, HYPE/USDC spot, and configured HIP-3 markets). ClickHouse instrument synchronization uses the complete metadata universe instead: every primary perpetual, every spot universe entry, and every HIP-3 entry, including delisted/non-tradeable rows. This separates database completeness from the feed's active subscription policy.
 The instrument registry is synchronized at startup and after successful metadata refreshes. This lets readers reconstruct the active market universe from ClickHouse without requiring a fresh `/info` request on every process start.
 
 ## QuestDB later

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use hip3_types::{FeedEvent, JournalRecord, RegistrySnapshot};
+use hip3_types::{AssetId, FeedEvent, JournalRecord, MetadataSymbol, RegistrySnapshot};
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -114,6 +114,11 @@ pub enum ClickHouseError {
     Server {
         status: reqwest::StatusCode,
         body: String,
+    },
+    #[error("invalid metadata for instrument {instrument}: {reason}")]
+    InvalidMetadata {
+        instrument: String,
+        reason: &'static str,
     },
     #[error("ClickHouse writer task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
@@ -233,6 +238,21 @@ impl ClickHouseWriter {
         insert_rows(&self.client, &self.config, "instruments", &rows).await
     }
 
+    pub async fn sync_instruments_from_metadata(
+        &self,
+        symbols: &[MetadataSymbol],
+        observed_at_ms: u64,
+    ) -> Result<(), ClickHouseError> {
+        let rows = symbols
+            .iter()
+            .map(|symbol| {
+                let row = InstrumentRow::from_metadata(symbol, observed_at_ms)?;
+                Ok(serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_owned()))
+            })
+            .collect::<Result<Vec<_>, ClickHouseError>>()?;
+        insert_rows(&self.client, &self.config, "instruments", &rows).await
+    }
+
     pub async fn shutdown(mut self) -> Result<ClickHouseStats, ClickHouseError> {
         let stats = Arc::clone(&self.stats);
         drop(self.tx);
@@ -310,6 +330,57 @@ struct InstrumentRow {
     delisted: bool,
     observed_at_ms: u64,
 }
+impl InstrumentRow {
+    fn from_metadata(
+        symbol: &MetadataSymbol,
+        observed_at_ms: u64,
+    ) -> Result<Self, ClickHouseError> {
+        let metadata_index = symbol
+            .metadata_index
+            .or(symbol.spot_universe_index)
+            .ok_or_else(|| ClickHouseError::InvalidMetadata {
+                instrument: symbol.key.to_string(),
+                reason: "metadata or spot universe index is missing",
+            })?;
+        let asset_id = if symbol.key.is_spot() {
+            AssetId::checked_spot(metadata_index)
+        } else if let Some(dex_index) = symbol.dex_index {
+            AssetId::checked_hip3_perp(dex_index, metadata_index)
+        } else {
+            Some(AssetId::primary_perp(metadata_index))
+        }
+        .ok_or_else(|| ClickHouseError::InvalidMetadata {
+            instrument: symbol.key.to_string(),
+            reason: "asset ID overflow",
+        })?;
+        let size_decimals = symbol
+            .size_decimals
+            .ok_or_else(|| ClickHouseError::InvalidMetadata {
+                instrument: symbol.key.to_string(),
+                reason: "size decimals are missing",
+            })?;
+
+        Ok(Self {
+            instrument_key: symbol.key.to_string(),
+            // Metadata symbols do not carry an allocated registry ID. The
+            // exchange asset identity is deterministic and unique across all
+            // market classes, so use it as the stable database symbol ID.
+            symbol_id: u64::from(asset_id.0),
+            asset_id: asset_id.0,
+            market_kind: symbol.key.kind.to_string(),
+            dex: symbol.key.dex.clone(),
+            coin: symbol.key.coin.clone(),
+            dex_index: symbol.dex_index,
+            metadata_index,
+            size_decimals,
+            price_decimals: symbol.price_decimals,
+            tradeable: symbol.tradeable,
+            delisted: symbol.delisted,
+            observed_at_ms,
+        })
+    }
+}
+
 
 impl EventRow {
     fn from_record(record: &JournalRecord<FeedEvent>) -> Self {
