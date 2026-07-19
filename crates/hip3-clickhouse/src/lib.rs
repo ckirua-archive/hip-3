@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use hip3_types::{FeedEvent, JournalRecord};
+use hip3_types::{FeedEvent, JournalRecord, RegistrySnapshot};
 use reqwest::Client;
 use serde::Serialize;
 use std::env;
@@ -49,6 +49,9 @@ impl ClickHouseConfig {
         let password = env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
         let database =
             env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| DEFAULT_DATABASE.to_owned());
+        if database.is_empty() || !database.chars().all(|character| character.is_ascii_alphanumeric() || character == '_') {
+            return Err(ClickHouseConfigError::InvalidSetting("CLICKHOUSE_DATABASE", "must contain only ASCII letters, digits, or underscores"));
+        }
         let queue_capacity = positive_env("CLICKHOUSE_QUEUE_CAPACITY", 16_384)?;
         let batch_size = positive_env("CLICKHOUSE_BATCH_SIZE", DEFAULT_BATCH_SIZE)?;
         let flush_ms = positive_env(
@@ -137,21 +140,17 @@ pub struct ClickHouseWriter {
     shutdown: Arc<Notify>,
     task: Option<JoinHandle<()>>,
     stats: Arc<SharedStats>,
+    client: Client,
+    config: ClickHouseConfig,
 }
 
 impl ClickHouseWriter {
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, ClickHouseError> {
         let client = Client::new();
-        execute(
-            &client,
-            &config,
-            &format!("CREATE DATABASE IF NOT EXISTS `{}`", config.database),
-        )
-        .await?;
-        execute(&client, &config, &format!(
-            "CREATE TABLE IF NOT EXISTS `{}`.`{}` (received_at_ms UInt64, exchange_ts_ms Nullable(UInt64), source LowCardinality(String), market_kind LowCardinality(String), dex String, coin String, payload String) ENGINE = MergeTree ORDER BY (source, received_at_ms, coin)",
-            config.database, TABLE
-        )).await?;
+        let schema = include_str!("../schema.sql").replace("`hyperliquid`", &format!("`{}`", config.database));
+        for statement in schema.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
+            execute(&client, &config, statement).await?;
+        }
 
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let shutdown = Arc::new(Notify::new());
@@ -161,9 +160,11 @@ impl ClickHouseWriter {
             failed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         });
+        let worker_client = client.clone();
+        let worker_config = config.clone();
         let task = tokio::spawn(run_writer(
-            client,
-            config,
+            worker_client,
+            worker_config,
             rx,
             shutdown.clone(),
             stats.clone(),
@@ -173,11 +174,39 @@ impl ClickHouseWriter {
             shutdown,
             task: Some(task),
             stats,
+            client,
+            config,
         })
     }
 
     pub fn stats(&self) -> ClickHouseStats {
         self.stats.snapshot()
+    }
+
+    pub async fn sync_instruments(&self, snapshot: &RegistrySnapshot, observed_at_ms: u64) -> Result<(), ClickHouseError> {
+        let rows = snapshot
+            .symbols
+            .iter()
+            .map(|symbol| {
+                serde_json::to_string(&InstrumentRow {
+                    instrument_key: symbol.key.to_string(),
+                    symbol_id: symbol.id.0,
+                    asset_id: symbol.asset_id.0,
+                    market_kind: symbol.key.kind.to_string(),
+                    dex: symbol.key.dex.clone(),
+                    coin: symbol.key.coin.clone(),
+                    dex_index: symbol.dex_index,
+                    metadata_index: symbol.metadata_index,
+                    size_decimals: symbol.size_decimals,
+                    price_decimals: symbol.price_decimals,
+                    tradeable: symbol.tradeable,
+                    delisted: symbol.delisted,
+                    observed_at_ms,
+                })
+                .unwrap_or_else(|_| "{}".to_owned())
+            })
+            .collect::<Vec<_>>();
+        insert_rows(&self.client, &self.config, "instruments", &rows).await
     }
 
     pub async fn shutdown(mut self) -> Result<ClickHouseStats, ClickHouseError> {
@@ -221,6 +250,23 @@ struct EventRow {
     dex: String,
     coin: String,
     payload: String,
+}
+
+#[derive(Serialize)]
+struct InstrumentRow {
+    instrument_key: String,
+    symbol_id: u64,
+    asset_id: u32,
+    market_kind: String,
+    dex: String,
+    coin: String,
+    dex_index: Option<u32>,
+    metadata_index: u32,
+    size_decimals: u8,
+    price_decimals: Option<u8>,
+    tradeable: bool,
+    delisted: bool,
+    observed_at_ms: u64,
 }
 
 impl EventRow {
@@ -269,20 +315,17 @@ async fn execute(
     }
 }
 
-async fn insert_batch(
-    client: &Client,
-    config: &ClickHouseConfig,
-    rows: &[String],
-) -> Result<(), ClickHouseError> {
+async fn insert_batch(client: &Client, config: &ClickHouseConfig, rows: &[String]) -> Result<(), ClickHouseError> {
+    insert_rows(client, config, TABLE, rows).await
+}
+
+async fn insert_rows(client: &Client, config: &ClickHouseConfig, table: &str, rows: &[String]) -> Result<(), ClickHouseError> {
     if rows.is_empty() {
         return Ok(());
     }
     let mut body = rows.join("\n");
     body.push('\n');
-    let query = format!(
-        "INSERT INTO `{}`.`{}` FORMAT JSONEachRow",
-        config.database, TABLE
-    );
+    let query = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", config.database, table);
     let response = client
         .post(config.base_url())
         .query(&[("query", query)])
@@ -367,5 +410,15 @@ mod tests {
         assert_eq!(row.market_kind, "perp");
         assert_eq!(row.coin, "HYPE");
         assert!(row.payload.contains("107.35"));
+    }
+
+    #[test]
+    fn schema_contains_registry_and_typed_market_tables() {
+        let schema = include_str!("../schema.sql");
+        for table in ["instruments", "feed_events", "mids", "asset_contexts", "trades", "book_snapshots", "subscription_events", "feed_status"] {
+            assert!(schema.contains(&format!("`hyperliquid`.`{table}`")), "missing table {table}");
+        }
+        assert!(schema.contains("ReplacingMergeTree(observed_at_ms)"));
+        assert!(schema.contains("PARTITION BY toDate(toDateTime(received_at_ms / 1000))"));
     }
 }

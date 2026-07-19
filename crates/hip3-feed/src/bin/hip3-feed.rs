@@ -66,6 +66,8 @@ enum RunError {
     Normalize(#[from] NormalizeError),
     #[error("websocket subscription encoding failed: {0}")]
     Subscription(#[from] hip3_feed_ws::SessionError),
+    #[error("ClickHouse persistence failed: {0}")]
+    ClickHouse(#[from] ClickHouseError),
 }
 
 #[tokio::main]
@@ -118,6 +120,7 @@ async fn run() -> Result<(), StartupError> {
 
     let clickhouse_writer = if let Some(clickhouse_config) = ClickHouseConfig::from_env()? {
         let writer = Arc::new(ClickHouseWriter::connect(clickhouse_config).await?);
+        writer.sync_instruments(&snapshot.registry.snapshot(), now_ms()).await?;
         eprintln!("hip3-feed: ClickHouse persistence enabled (database hyperliquid)");
         Some(writer)
     } else {
@@ -155,7 +158,7 @@ async fn run() -> Result<(), StartupError> {
 
     let result = if config.live {
         tokio::select! {
-            result = run_live(&config, &discovery, &mut runtime, fanout.clone()) => result,
+            result = run_live(&config, &discovery, &mut runtime, fanout.clone(), clickhouse_writer.as_deref()) => result,
             signal = tokio::signal::ctrl_c() => {
                 signal.map_err(StartupError::Io)?;
                 eprintln!("hip3-feed: shutdown signal received");
@@ -207,6 +210,7 @@ async fn run_live(
     discovery: &MetadataDiscovery<hip3_feed::HyperliquidInfoClient>,
     runtime: &mut FeedRuntime,
     fanout: FeedEventFanout,
+    clickhouse: Option<&ClickHouseWriter>,
 ) -> Result<(), RunError> {
     let websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
     let mut reconnect_delay = config.reconnect_backoff.initial;
@@ -282,6 +286,9 @@ async fn run_live(
                     match outcome {
                         Ok(snapshot) => {
                             let received_at = now_ms();
+                            if let Some(writer) = clickhouse {
+                                writer.sync_instruments(&snapshot.registry.snapshot(), received_at).await?;
+                            }
                             runtime.apply_metadata_snapshot(snapshot, received_at)?;
                             let after = runtime.core().desired_subscriptions();
                             let unsubscribe = before.difference(after).map(hip3_feed_ws::encode_unsubscribe_request).collect::<Result<Vec<_>, _>>()?;
