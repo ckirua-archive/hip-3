@@ -120,7 +120,9 @@ async fn run() -> Result<(), StartupError> {
 
     let clickhouse_writer = if let Some(clickhouse_config) = ClickHouseConfig::from_env()? {
         let writer = Arc::new(ClickHouseWriter::connect(clickhouse_config).await?);
-        writer.sync_instruments(&snapshot.registry.snapshot(), now_ms()).await?;
+        writer
+            .sync_instruments(&snapshot.registry.snapshot(), now_ms())
+            .await?;
         eprintln!("hip3-feed: ClickHouse persistence enabled (database hyperliquid)");
         Some(writer)
     } else {

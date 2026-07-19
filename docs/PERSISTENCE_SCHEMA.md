@@ -6,7 +6,7 @@ The database is `hyperliquid`. The schema is bootstrapped by `hip3-clickhouse` f
 
 - `instruments` is the durable metadata registry. It uses `ReplacingMergeTree(observed_at_ms)` and is keyed by `instrument_key`; consumers should use `FINAL` when they require the latest row after a refresh.
 - `feed_events` is the immutable raw normalized-event landing table.
-- `mids`, `asset_contexts`, `trades`, and `book_snapshots` are typed analytical tables reserved for event projections.
+- `mids`, `asset_contexts`, `trades`, and `book_snapshots` are typed analytical projections populated asynchronously from normalized events.
 - `subscription_events` and `feed_status` retain operational state.
 - Market event tables are partitioned by event day and have bounded TTLs. `instruments` has no TTL.
 

@@ -3,6 +3,7 @@
 use hip3_types::{FeedEvent, JournalRecord, RegistrySnapshot};
 use reqwest::Client;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,6 +11,8 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
+mod projection;
+use projection::{project_event, ProjectionRow};
 
 pub const DEFAULT_DATABASE: &str = "hyperliquid";
 const TABLE: &str = "feed_events";
@@ -49,8 +52,15 @@ impl ClickHouseConfig {
         let password = env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
         let database =
             env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| DEFAULT_DATABASE.to_owned());
-        if database.is_empty() || !database.chars().all(|character| character.is_ascii_alphanumeric() || character == '_') {
-            return Err(ClickHouseConfigError::InvalidSetting("CLICKHOUSE_DATABASE", "must contain only ASCII letters, digits, or underscores"));
+        if database.is_empty()
+            || !database
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            return Err(ClickHouseConfigError::InvalidSetting(
+                "CLICKHOUSE_DATABASE",
+                "must contain only ASCII letters, digits, or underscores",
+            ));
         }
         let queue_capacity = positive_env("CLICKHOUSE_QUEUE_CAPACITY", 16_384)?;
         let batch_size = positive_env("CLICKHOUSE_BATCH_SIZE", DEFAULT_BATCH_SIZE)?;
@@ -135,8 +145,13 @@ impl SharedStats {
     }
 }
 
+struct QueuedRow {
+    table: &'static str,
+    row: String,
+}
+
 pub struct ClickHouseWriter {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<QueuedRow>,
     shutdown: Arc<Notify>,
     task: Option<JoinHandle<()>>,
     stats: Arc<SharedStats>,
@@ -147,8 +162,13 @@ pub struct ClickHouseWriter {
 impl ClickHouseWriter {
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, ClickHouseError> {
         let client = Client::new();
-        let schema = include_str!("../schema.sql").replace("`hyperliquid`", &format!("`{}`", config.database));
-        for statement in schema.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
+        let schema = include_str!("../schema.sql")
+            .replace("`hyperliquid`", &format!("`{}`", config.database));
+        for statement in schema
+            .split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+        {
             execute(&client, &config, statement).await?;
         }
 
@@ -183,7 +203,11 @@ impl ClickHouseWriter {
         self.stats.snapshot()
     }
 
-    pub async fn sync_instruments(&self, snapshot: &RegistrySnapshot, observed_at_ms: u64) -> Result<(), ClickHouseError> {
+    pub async fn sync_instruments(
+        &self,
+        snapshot: &RegistrySnapshot,
+        observed_at_ms: u64,
+    ) -> Result<(), ClickHouseError> {
         let rows = snapshot
             .symbols
             .iter()
@@ -210,9 +234,9 @@ impl ClickHouseWriter {
     }
 
     pub async fn shutdown(mut self) -> Result<ClickHouseStats, ClickHouseError> {
-        self.shutdown.notify_one();
         let stats = Arc::clone(&self.stats);
         drop(self.tx);
+        self.shutdown.notify_one();
         if let Some(task) = self.task.take() {
             task.await?;
         }
@@ -222,22 +246,40 @@ impl ClickHouseWriter {
 
 impl ClickHouseWriter {
     pub fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> bool {
-        let row = EventRow::from_record(record);
-        let encoded = match serde_json::to_string(&row) {
-            Ok(encoded) => encoded,
+        let raw = EventRow::from_record(&record);
+        let raw = match serde_json::to_string(&raw) {
+            Ok(row) => row,
             Err(_) => return false,
         };
-        match self.tx.try_send(encoded) {
-            Ok(()) => {
-                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
-                true
+        let projections = project_event(&record);
+        let row_count = projections.len().saturating_add(1);
+        let mut permits = match self.tx.try_reserve_many(row_count) {
+            Ok(permits) => permits,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.stats
+                    .dropped
+                    .fetch_add(row_count as u64, Ordering::Relaxed);
+                return false;
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(())) => return false,
+        };
+        permits
+            .next()
+            .expect("reserved raw feed event row")
+            .send(QueuedRow {
+                table: TABLE,
+                row: raw,
+            });
+        for ProjectionRow { table, row } in projections {
+            permits
+                .next()
+                .expect("reserved projection row")
+                .send(QueuedRow { table, row });
         }
+        self.stats
+            .enqueued
+            .fetch_add(row_count as u64, Ordering::Relaxed);
+        true
     }
 }
 
@@ -270,7 +312,7 @@ struct InstrumentRow {
 }
 
 impl EventRow {
-    fn from_record(record: JournalRecord<FeedEvent>) -> Self {
+    fn from_record(record: &JournalRecord<FeedEvent>) -> Self {
         let market = record.market.clone();
         let (market_kind, dex, coin) = market
             .map(|key| {
@@ -314,18 +356,21 @@ async fn execute(
         })
     }
 }
-
-async fn insert_batch(client: &Client, config: &ClickHouseConfig, rows: &[String]) -> Result<(), ClickHouseError> {
-    insert_rows(client, config, TABLE, rows).await
-}
-
-async fn insert_rows(client: &Client, config: &ClickHouseConfig, table: &str, rows: &[String]) -> Result<(), ClickHouseError> {
+async fn insert_rows(
+    client: &Client,
+    config: &ClickHouseConfig,
+    table: &str,
+    rows: &[String],
+) -> Result<(), ClickHouseError> {
     if rows.is_empty() {
         return Ok(());
     }
     let mut body = rows.join("\n");
     body.push('\n');
-    let query = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", config.database, table);
+    let query = format!(
+        "INSERT INTO `{}`.`{}` FORMAT JSONEachRow",
+        config.database, table
+    );
     let response = client
         .post(config.base_url())
         .query(&[("query", query)])
@@ -346,7 +391,7 @@ async fn insert_rows(client: &Client, config: &ClickHouseConfig, table: &str, ro
 async fn run_writer(
     client: Client,
     config: ClickHouseConfig,
-    mut rx: mpsc::Receiver<String>,
+    mut rx: mpsc::Receiver<QueuedRow>,
     shutdown: Arc<Notify>,
     stats: Arc<SharedStats>,
 ) {
@@ -355,11 +400,25 @@ async fn run_writer(
     loop {
         tokio::select! {
             value = rx.recv() => match value {
-                Some(row) => { rows.push(row); if rows.len() >= config.batch_size { flush(&client, &config, &mut rows, &stats).await; } }
-                None => { flush(&client, &config, &mut rows, &stats).await; break; }
+                Some(row) => {
+                    rows.push(row);
+                    if rows.len() >= config.batch_size {
+                        flush(&client, &config, &mut rows, &stats).await;
+                    }
+                }
+                None => {
+                    flush(&client, &config, &mut rows, &stats).await;
+                    break;
+                }
             },
             _ = ticker.tick() => flush(&client, &config, &mut rows, &stats).await,
-            _ = shutdown.notified() => { while let Ok(row) = rx.try_recv() { rows.push(row); } flush(&client, &config, &mut rows, &stats).await; break; }
+            _ = shutdown.notified() => {
+                while let Some(row) = rx.recv().await {
+                    rows.push(row);
+                }
+                flush(&client, &config, &mut rows, &stats).await;
+                break;
+            }
         }
     }
 }
@@ -367,29 +426,48 @@ async fn run_writer(
 async fn flush(
     client: &Client,
     config: &ClickHouseConfig,
-    rows: &mut Vec<String>,
+    rows: &mut Vec<QueuedRow>,
     stats: &SharedStats,
 ) {
     if rows.is_empty() {
         return;
     }
-    match insert_batch(client, config, rows).await {
-        Ok(()) => stats
-            .written
-            .fetch_add(rows.len() as u64, Ordering::Relaxed),
-        Err(error) => {
-            tracing::error!(error = %error, rows = rows.len(), "ClickHouse batch insert failed");
-            stats.failed.fetch_add(rows.len() as u64, Ordering::Relaxed);
-            0
+    let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
+    for QueuedRow { table, row } in rows.drain(..) {
+        grouped.entry(table).or_default().push(row);
+    }
+    for (table, table_rows) in grouped {
+        for batch in table_rows.chunks(config.batch_size) {
+            match insert_rows(client, config, table, batch).await {
+                Ok(()) => {
+                    stats
+                        .written
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        error = %error,
+                        table,
+                        rows = batch.len(),
+                        "ClickHouse batch insert failed"
+                    );
+                    stats
+                        .failed
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                }
+            }
         }
-    };
-    rows.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::EventRow;
-    use hip3_types::{FeedEvent, JournalRecord, JournalSource, MarketKey, MidsUpdate, Price};
+    use super::{ClickHouseConfig, ClickHouseError, ClickHouseWriter, EventRow};
+    use hip3_types::{
+        FeedEvent, JournalRecord, JournalSource, MarketKey, MidsUpdate, Price, Quantity, Trade,
+        TradeBatch, TradeSide,
+    };
+    use reqwest::Client;
 
     #[test]
     fn event_row_preserves_queryable_market_columns_and_payload() {
@@ -405,7 +483,7 @@ mod tests {
                 received_at_ms: 10,
             }),
         };
-        let row = EventRow::from_record(record);
+        let row = EventRow::from_record(&record);
         assert_eq!(row.source, "mids");
         assert_eq!(row.market_kind, "perp");
         assert_eq!(row.coin, "HYPE");
@@ -415,10 +493,134 @@ mod tests {
     #[test]
     fn schema_contains_registry_and_typed_market_tables() {
         let schema = include_str!("../schema.sql");
-        for table in ["instruments", "feed_events", "mids", "asset_contexts", "trades", "book_snapshots", "subscription_events", "feed_status"] {
-            assert!(schema.contains(&format!("`hyperliquid`.`{table}`")), "missing table {table}");
+        for table in [
+            "instruments",
+            "feed_events",
+            "mids",
+            "asset_contexts",
+            "trades",
+            "book_snapshots",
+            "subscription_events",
+            "feed_status",
+        ] {
+            assert!(
+                schema.contains(&format!("`hyperliquid`.`{table}`")),
+                "missing table {table}"
+            );
         }
         assert!(schema.contains("ReplacingMergeTree(observed_at_ms)"));
         assert!(schema.contains("PARTITION BY toDate(toDateTime(received_at_ms / 1000))"));
+    }
+    async fn count_rows(
+        client: &Client,
+        config: &ClickHouseConfig,
+        table: &str,
+    ) -> Result<u64, ClickHouseError> {
+        let query = format!("SELECT count() FROM `{}`.`{}`", config.database, table);
+        let response = client
+            .post(config.base_url())
+            .query(&[("query", query)])
+            .basic_auth(&config.user, Some(&config.password))
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(ClickHouseError::Server { status, body });
+        }
+        body.trim().parse().map_err(|_| ClickHouseError::Server {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body,
+        })
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn writer_clickhouse_smoke() {
+        let config = match ClickHouseConfig::from_env() {
+            Ok(Some(config)) => config,
+            Ok(None) => return,
+            Err(_) => panic!("invalid ClickHouse environment"),
+        };
+
+        let writer = ClickHouseWriter::connect(config.clone())
+            .await
+            .unwrap_or_else(|_| panic!("ClickHouse writer connection failed"));
+        let client = Client::new();
+        let mids_before = count_rows(&client, &config, "mids")
+            .await
+            .unwrap_or_else(|_| panic!("failed to query mids count"));
+        let trades_before = count_rows(&client, &config, "trades")
+            .await
+            .unwrap_or_else(|_| panic!("failed to query trades count"));
+
+        let market = MarketKey::hype_perp();
+        assert!(writer.try_enqueue(JournalRecord::new(
+            1_700_000_000_001,
+            Some(1_700_000_000_000),
+            JournalSource::Mids,
+            Some(market.clone()),
+            FeedEvent::Mids(MidsUpdate {
+                market: market.clone(),
+                mid: Price::new(12345, 2),
+                exchange_ts_ms: Some(1_700_000_000_000),
+                received_at_ms: 1_700_000_000_001,
+            }),
+        )));
+        assert!(writer.try_enqueue(JournalRecord::new(
+            1_700_000_000_002,
+            Some(1_700_000_000_001),
+            JournalSource::Trades,
+            Some(market.clone()),
+            FeedEvent::Trades(TradeBatch {
+                market,
+                trades: vec![Trade {
+                    trade_id: Some("clickhouse-writer-smoke".to_owned()),
+                    price: Price::new(12346, 2),
+                    size: Quantity::new(1, 1),
+                    side: TradeSide::Buy,
+                    exchange_ts_ms: Some(1_700_000_000_001),
+                }],
+                exchange_ts_ms: Some(1_700_000_000_001),
+                received_at_ms: 1_700_000_000_002,
+            }),
+        )));
+
+        let stats = writer
+            .shutdown()
+            .await
+            .unwrap_or_else(|_| panic!("ClickHouse writer shutdown failed"));
+
+        let mids_after = count_rows(&client, &config, "mids")
+            .await
+            .unwrap_or_else(|_| panic!("failed to query mids count after flush"));
+        let trades_after = count_rows(&client, &config, "trades")
+            .await
+            .unwrap_or_else(|_| panic!("failed to query trades count after flush"));
+        assert!(
+            mids_after >= mids_before.saturating_add(1),
+            "mids count did not increase: mids_before={}, mids_after={}, trades_before={}, trades_after={}, enqueued={}, written={}, failed={}, dropped={}",
+            mids_before,
+            mids_after,
+            trades_before,
+            trades_after,
+            stats.enqueued,
+            stats.written,
+            stats.failed,
+            stats.dropped
+        );
+        assert!(
+            trades_after >= trades_before.saturating_add(1),
+            "trades count did not increase: mids_before={}, mids_after={}, trades_before={}, trades_after={}, enqueued={}, written={}, failed={}, dropped={}",
+            mids_before,
+            mids_after,
+            trades_before,
+            trades_after,
+            stats.enqueued,
+            stats.written,
+            stats.failed,
+            stats.dropped
+        );
     }
 }
