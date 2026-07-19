@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 pub enum FeedChannel {
     AllMids { dex: Option<String> },
     AllDexsAssetCtxs,
+    /// A per-market asset context stream.  The market is carried by
+    /// [`SubscriptionKey::market`], and is therefore never valid globally.
+    ActiveAssetCtx,
     L2Book,
     Trades,
 }
@@ -101,9 +104,12 @@ fn desired_for_registry(registry: &SymbolRegistry) -> BTreeSet<SubscriptionKey> 
     desired.insert(SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs));
     let mut dexes = BTreeSet::new();
     for symbol in registry.symbols().iter().filter(|symbol| symbol.is_active()) {
+        if symbol.key.kind == MarketKind::Perp {
+            desired.insert(SubscriptionKey::market(symbol.key.clone(), FeedChannel::ActiveAssetCtx));
+        }
         desired.insert(SubscriptionKey::market(symbol.key.clone(), FeedChannel::L2Book));
         desired.insert(SubscriptionKey::market(symbol.key.clone(), FeedChannel::Trades));
-        if symbol.key.kind == MarketKind::Perp && !symbol.key.dex.is_empty() { dexes.insert(symbol.key.dex.clone()); }
+        if symbol.key.is_hip3() { dexes.insert(symbol.key.dex.clone()); }
     }
     for dex in dexes { desired.insert(SubscriptionKey::global(FeedChannel::AllMids { dex: Some(dex) })); }
     desired

@@ -18,6 +18,24 @@ use thiserror::Error;
 
 use hip3_feed_ws::LiveWebSocketConfig;
 
+/// Split the complete desired universe into the two independently owned
+/// websocket slots. The predicates are complementary, so a key can never be
+/// emitted to both transports.
+pub fn partition_subscriptions(
+    desired: &BTreeSet<SubscriptionKey>,
+) -> (BTreeSet<SubscriptionKey>, BTreeSet<SubscriptionKey>) {
+    let mut global = BTreeSet::new();
+    let mut market = BTreeSet::new();
+    for key in desired {
+        if key.market.is_none() {
+            global.insert(key.clone());
+        } else {
+            market.insert(key.clone());
+        }
+    }
+    (global, market)
+}
+
 /// A cancellation handle for caller-owned orchestration loops.
 ///
 /// Cloning this value is safe: cancellation is an atomic state transition and
@@ -136,8 +154,11 @@ impl OrchestratorConfig {
     }
 
     pub fn from_feed_config(config: &FeedConfig, metrics: FeedMetrics) -> Self {
+        let mut websocket = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+        websocket.request_min_interval = config.ws_request_min_interval;
+        websocket.request_burst = config.ws_request_burst;
         Self {
-            websocket: LiveWebSocketConfig::url(config.feed_ws_url.clone()),
+            websocket,
             reconnect_backoff: config.reconnect_backoff,
             metrics,
         }
@@ -193,7 +214,10 @@ where
         config: &FeedConfig,
         metrics: FeedMetrics,
     ) -> Self {
-        Self::with_options(coordinator, session, LiveWebSocketConfig::url(config.feed_ws_url.clone()), config.reconnect_backoff, metrics)
+        let mut websocket = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+        websocket.request_min_interval = config.ws_request_min_interval;
+        websocket.request_burst = config.ws_request_burst;
+        Self::with_options(coordinator, session, websocket, config.reconnect_backoff, metrics)
     }
     pub fn coordinator_mut(&mut self) -> &mut MetadataRefreshCoordinator<D> { &mut self.coordinator }
     pub fn session(&self) -> &SubscriptionSession<T> { &self.session }

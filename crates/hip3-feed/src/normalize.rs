@@ -156,21 +156,69 @@ fn subscription_key(channel: &str, value: &Value) -> Result<SubscriptionKey, Nor
     let kind = object.get("type").and_then(Value::as_str).unwrap_or_default();
     match kind {
         "allMids" => {
-            let dex = object.get("dex").and_then(Value::as_str).map(str::to_owned);
+            let dex = match object.get("dex") {
+                None => None,
+                Some(Value::String(value)) if !value.trim().is_empty() && !value.contains(':') => Some(value.clone()),
+                _ => return Err(NormalizeError::channel(channel, "allMids DEX is malformed")),
+            };
+            if object.len() != if dex.is_some() { 2 } else { 1 } {
+                return Err(NormalizeError::channel(channel, "allMids subscription has unexpected fields"));
+            }
             Ok(SubscriptionKey::global(FeedChannel::AllMids { dex }))
         }
-        "allDexsAssetCtxs" => Ok(SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs)),
+        "allDexsAssetCtxs" if object.len() == 1 => {
+            Ok(SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs))
+        }
+        "activeAssetCtx" => {
+            let raw_coin = object
+                .get("coin")
+                .and_then(Value::as_str)
+                .ok_or_else(|| NormalizeError::channel(channel, "activeAssetCtx subscription has no coin"))?;
+            if object.len() != 2 {
+                return Err(NormalizeError::channel(channel, "activeAssetCtx subscription has unexpected fields"));
+            }
+            let market = parse_wire_market(channel, raw_coin, true)?;
+            Ok(SubscriptionKey::market(market, FeedChannel::ActiveAssetCtx))
+        }
         "l2Book" | "trades" => {
             let raw_coin = object
                 .get("coin")
                 .and_then(Value::as_str)
                 .ok_or_else(|| NormalizeError::channel(channel, "subscription market has no coin"))?;
-            let market = market_from_wire_coin(raw_coin, object.get("dex").and_then(Value::as_str));
+            if object.len() != 2 {
+                return Err(NormalizeError::channel(channel, "subscription market has unexpected fields"));
+            }
+            let market = parse_wire_market(channel, raw_coin, false)?;
             let channel_kind = if kind == "l2Book" { FeedChannel::L2Book } else { FeedChannel::Trades };
             Ok(SubscriptionKey::market(market, channel_kind))
         }
         _ => Err(NormalizeError::channel(channel, format!("unknown subscription type {kind:?}"))),
     }
+}
+
+fn parse_wire_market(channel: &str, coin: &str, active_context: bool) -> Result<MarketKey, NormalizeError> {
+    if coin.trim() != coin || coin.is_empty() || coin.chars().any(char::is_whitespace) {
+        return Err(NormalizeError::channel(channel, "subscription market identity is malformed"));
+    }
+    let market = match coin.split_once(':') {
+        Some((dex, name)) if !dex.is_empty() && !name.is_empty() && !name.contains(':') => {
+            MarketKey::hip3_perp(dex.to_owned(), name.to_owned())
+        }
+        Some(_) => return Err(NormalizeError::channel(channel, "subscription market identity is ambiguous")),
+        None if !active_context && coin.starts_with('@') => MarketKey::spot(coin.to_owned()),
+        None if !coin.starts_with('@') => MarketKey::primary_perp(coin.to_owned()),
+        None => return Err(NormalizeError::channel(channel, "spot identity is not valid for activeAssetCtx")),
+    };
+    if active_context && !market.is_primary_perp() && !market.is_hip3() {
+        return Err(NormalizeError::channel(channel, "activeAssetCtx requires a perpetual market"));
+    }
+    market
+        .validate()
+        .map_err(|error| NormalizeError::channel(channel, error.to_string()))?;
+    if market.canonical_name() != coin {
+        return Err(NormalizeError::channel(channel, "subscription market identity is not canonical"));
+    }
+    Ok(market)
 }
 
 fn normalize_mids(
@@ -203,13 +251,49 @@ fn normalize_all_contexts(
     registry: &SymbolRegistry,
     received_at_ms: u64,
 ) -> NormalizationResult {
-    let mut result = Vec::new();
+    let mut raw = Vec::new();
     for entry in payload.entries {
-        normalize_context_entry(channel, &entry, payload.time, registry, received_at_ms, &mut result)?;
+        normalize_context_entry(channel, &entry, payload.time, registry, received_at_ms, &mut raw)?;
     }
-    Ok(result)
+    dedupe_context_events(raw)
 }
 
+fn dedupe_context_events(items: Vec<Normalized>) -> NormalizationResult {
+    let mut contexts: BTreeMap<MarketKey, (AssetCtxUpdate, Option<u64>)> = BTreeMap::new();
+    let mut result = Vec::new();
+    for item in items {
+        let Normalized::Event(FeedEvent::AssetCtx(update)) = item else {
+            result.push(item);
+            continue;
+        };
+        let key = update.market.clone();
+        let timestamp = update.exchange_ts_ms;
+        match contexts.get_mut(&key) {
+            None => {
+                contexts.insert(key, (update, timestamp));
+            }
+            Some((current, current_timestamp)) => {
+                let newer = match (timestamp, *current_timestamp) {
+                    (Some(incoming), Some(current)) => incoming >= current,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => true,
+                };
+                if newer {
+                    let prior = current.context.clone();
+                    let mut incoming = update;
+                    incoming.context.mark_price = incoming.context.mark_price.or(prior.mark_price);
+                    incoming.context.oracle_price = incoming.context.oracle_price.or(prior.oracle_price);
+                    incoming.context.funding = incoming.context.funding.or(prior.funding);
+                    *current_timestamp = timestamp.or(*current_timestamp);
+                    *current = incoming;
+                }
+            }
+        }
+    }
+    result.extend(contexts.into_values().map(|(update, _)| Normalized::Event(FeedEvent::AssetCtx(update))));
+    Ok(result)
+}
 fn normalize_context_entry(
     channel: &str,
     entry: &DexAssetCtx,
@@ -247,7 +331,11 @@ fn normalize_active_context(
     registry: &SymbolRegistry,
     received_at_ms: u64,
 ) -> NormalizationResult {
-    let market = resolve_market(registry, &payload.coin, None);
+    let wire_market = parse_wire_market(channel, &payload.coin, true)?;
+    let market = registry
+        .lookup(&wire_market)
+        .filter(|symbol| symbol.is_active() && (symbol.key.is_primary_perp() || symbol.key.is_hip3()))
+        .map(|symbol| symbol.key.clone());
     let Some(market) = market else {
         return Ok(vec![Normalized::Ignored(IgnoredUnknown {
             channel: channel.to_owned(),
@@ -263,7 +351,6 @@ fn normalize_active_context(
         received_at_ms,
     }))])
 }
-
 fn normalize_book(
     channel: &str,
     payload: L2BookPayload,
@@ -509,12 +596,6 @@ fn resolve_market(registry: &SymbolRegistry, wire_coin: &str, dex: Option<&str>)
     })
 }
 
-fn market_from_wire_coin(coin: &str, dex: Option<&str>) -> MarketKey {
-    if let Some(dex) = dex.filter(|value| !value.is_empty()) {
-        return MarketKey::hip3_perp(dex, coin.strip_prefix(&format!("{dex}:")).unwrap_or(coin));
-    }
-    if let Some((dex, name)) = coin.split_once(':') { MarketKey::hip3_perp(dex, name) } else if coin.starts_with('@') { MarketKey::spot(coin) } else { MarketKey::primary_perp(coin) }
-}
 
 fn value_detail(value: &Value) -> String {
     value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())

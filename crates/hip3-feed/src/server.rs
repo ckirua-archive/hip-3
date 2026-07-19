@@ -10,6 +10,7 @@ use crate::protocol::{
     FeedError, FeedErrorCode, FeedFrame, FeedRequest, FeedRequestEnvelope, FeedResponse,
     FeedResponseEnvelope, FeedStats, RequestValidationError,
 };
+use crate::runtime::PersistenceCounters;
 use crate::tcp::{self, FrameError, DEFAULT_MAX_FRAME_LEN};
 use hip3_types::{FeedChannel, FeedEvent, MarketKey, SubscriptionKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +48,7 @@ struct ServerState {
     fanout: FeedEventFanout,
     subscriptions: Mutex<BTreeMap<u64, BTreeSet<SubscriptionKey>>>,
     decode_errors: AtomicU64,
+    persistence: PersistenceCounters,
 }
 
 /// A transport-independent feed server.  It can be attached to any listener
@@ -83,6 +85,7 @@ impl FeedServer {
                 fanout,
                 subscriptions: Mutex::new(BTreeMap::new()),
                 decode_errors: AtomicU64::new(0),
+                persistence: PersistenceCounters::default(),
             }),
             max_frame_len,
         }
@@ -96,6 +99,15 @@ impl FeedServer {
 
     pub fn core(&self) -> Arc<RwLock<FeedCore>> { Arc::clone(&self.state.core) }
     pub fn fanout(&self) -> FeedEventFanout { self.state.fanout.clone() }
+    /// Shares runtime persistence counters with `GetStats`.
+    pub fn with_persistence_counters(mut self, counters: PersistenceCounters) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("persistence counters must be configured before cloning the server")
+            .persistence = counters;
+        self
+    }
+
+    pub fn persistence_counters(&self) -> PersistenceCounters { self.state.persistence.clone() }
 
     /// Bind a listener and return a serving handle.
     pub async fn bind<A>(
@@ -270,10 +282,18 @@ impl FeedServer {
                 }
             },
             FeedRequest::GetStats => {
-                let health = core.health();
                 let symbols = core.registry().symbols();
-                let subscriptions = self.state.subscriptions.lock().await.values().map(BTreeSet::len).sum::<usize>();
+                let subscriptions = self
+                    .state
+                    .subscriptions
+                    .lock()
+                    .await
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum::<usize>();
+                let health = core.health();
                 let fanout = self.state.fanout.stats();
+                let persistence = self.state.persistence.snapshot();
                 FeedResponse::stats(FeedStats {
                     symbols: symbols.len() as u64,
                     active_symbols: symbols.iter().filter(|symbol| symbol.is_active()).count() as u64,
@@ -282,6 +302,9 @@ impl FeedServer {
                     dropped_events: fanout.dropped,
                     decode_errors: self.state.decode_errors.load(Ordering::Relaxed),
                     last_event_at_ms: core.latest_received_at_ms(),
+                    persistence_accepted: persistence.accepted,
+                    persistence_dropped: persistence.dropped,
+                    persistence_failed: persistence.failed,
                 })
             }
             FeedRequest::Subscribe { subscription } => {

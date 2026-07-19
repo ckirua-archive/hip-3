@@ -1,23 +1,32 @@
+use hip3_clickhouse::{ClickHouseConfig, ClickHouseConfigError, ClickHouseError, ClickHouseWriter};
+use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter, StreamId};
 use hip3_feed::{
-    normalize_frame, ClientError, FeedConfig, FeedEventFanout, FeedRuntime, FeedRuntimeError,
-    FanoutError, MetadataDiscovery, MetadataError, Normalized, NormalizeError,
+    normalize_frame, ClientError, FanoutError, FeedConfig, FeedEventFanout, FeedRuntime,
+    FeedRuntimeError, JournalEnqueueResult, JournalSink, MetadataDiscovery, MetadataError,
+    NormalizeError, Normalized, SinkEnqueueOutcome,
 };
-use hip3_journal::{JournalConfig, JournalError, JournalWriter};
 use hip3_feed_ws::{
     encode_subscription_request, LiveWebSocketConfig, LiveWebSocketEvent, LiveWebSocketRunner,
+    INITIAL_INTERLEAVE_BATCH_SIZE,
 };
+use hip3_types::{FeedChannel, FeedEvent, JournalRecord, MarketKey, SubscriptionKey};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 #[derive(Debug, Error)]
 enum StartupError {
     #[error("feed configuration failed: {0}")]
     Config(#[from] hip3_feed::ConfigError),
+    #[error("ClickHouse configuration failed: {0}")]
+    ClickHouseConfig(#[from] ClickHouseConfigError),
+    #[error("ClickHouse startup failed: {0}")]
+    ClickHouse(#[from] ClickHouseError),
     #[error("initial metadata discovery failed: {0}")]
     Metadata(#[from] MetadataError),
     #[error("feed runtime construction failed: {0}")]
@@ -30,6 +39,66 @@ enum StartupError {
     Run(#[from] RunError),
 }
 
+struct ClickHouseSink(Arc<ClickHouseWriter>);
+
+impl JournalSink for ClickHouseSink {
+    fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> Result<bool, EnqueueError> {
+        Ok(self.0.try_enqueue(record))
+    }
+
+    fn sink_name(&self) -> &str { "clickhouse" }
+
+    fn try_enqueue_outcomes(
+        &self,
+        record: JournalRecord<FeedEvent>,
+    ) -> Vec<SinkEnqueueOutcome> {
+        let outcome = if self.0.try_enqueue(record) {
+            JournalEnqueueResult::Enqueued
+        } else {
+            // ClickHouseWriter currently exposes only a boolean enqueue result;
+            // preserve that API's closed/queue-full ambiguity as a failed
+            // enqueue rather than claiming the record was accepted.
+            JournalEnqueueResult::Failed(EnqueueError::Closed)
+        };
+        vec![SinkEnqueueOutcome { sink: self.sink_name().to_owned(), outcome }]
+    }
+}
+
+struct CompositeSink(Vec<Arc<dyn JournalSink>>);
+
+impl JournalSink for CompositeSink {
+    fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> Result<bool, EnqueueError> {
+        let mut accepted = false;
+        let mut first_error = None;
+        for sink in &self.0 {
+            match sink.try_enqueue(record.clone()) {
+                Ok(value) => accepted |= value,
+                Err(error) => {
+                    eprintln!("hip3-feed: journal sink enqueue failed: {error}");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(accepted),
+        }
+    }
+
+    fn try_enqueue_outcomes(
+        &self,
+        record: JournalRecord<FeedEvent>,
+    ) -> Vec<SinkEnqueueOutcome> {
+        let mut outcomes = Vec::with_capacity(self.0.len());
+        for sink in &self.0 {
+            outcomes.extend(sink.try_enqueue_outcomes(record.clone()));
+        }
+        outcomes
+    }
+}
+
 #[derive(Debug, Error)]
 enum RunError {
     #[error("feed runtime rejected normalized event: {0}")]
@@ -40,6 +109,10 @@ enum RunError {
     Normalize(#[from] NormalizeError),
     #[error("websocket subscription encoding failed: {0}")]
     Subscription(#[from] hip3_feed_ws::SessionError),
+    #[error("ClickHouse persistence failed: {0}")]
+    ClickHouse(#[from] ClickHouseError),
+    #[error("runtime I/O failed: {0}")]
+    Io(#[from] io::Error),
 }
 
 #[tokio::main]
@@ -61,10 +134,15 @@ async fn run() -> Result<(), StartupError> {
     // process never advertises an empty or partial market universe.
     let discovery = MetadataDiscovery::new(config.info_url.clone())?;
     let snapshot = discovery.discover().await?;
-    eprintln!("hip3-feed: discovered {} active/known symbols", snapshot.registry.len());
-
+    eprintln!(
+        "hip3-feed: discovered {} active/known symbols",
+        snapshot.registry.len()
+    );
     let mut runtime = FeedRuntime::new(snapshot.clone())?;
-    eprintln!("hip3-feed: complete subscription set has {} channels", runtime.core().desired_subscriptions().len());
+    eprintln!(
+        "hip3-feed: complete subscription set has {} channels",
+        runtime.core().desired_subscriptions().len()
+    );
 
     let journal_writer = if let Some(root) = config.journal_dir.as_ref() {
         let writer = JournalWriter::open_with_config(
@@ -78,13 +156,50 @@ async fn run() -> Result<(), StartupError> {
         )
         .await?;
         let writer = Arc::new(writer);
-        runtime = runtime.with_journal_writer(Arc::clone(&writer));
-        eprintln!("hip3-feed: journaling enabled at {}", root.display());
+        eprintln!("hip3-feed: local journaling enabled at {}", root.display());
         Some(writer)
     } else {
-        eprintln!("hip3-feed: journaling disabled");
+        eprintln!("hip3-feed: local journaling disabled");
         None
     };
+
+    let clickhouse_writer = if let Some(clickhouse_config) = ClickHouseConfig::from_env()? {
+        let writer = Arc::new(ClickHouseWriter::connect(clickhouse_config).await?);
+        writer
+            .sync_instruments_from_metadata(&snapshot.database_symbols, now_ms())
+            .await?;
+        eprintln!("hip3-feed: ClickHouse persistence enabled (database hyperliquid)");
+        Some(writer)
+    } else {
+        eprintln!("hip3-feed: ClickHouse persistence disabled");
+        None
+    };
+
+    if let (Some(root), Some(writer)) = (config.journal_dir.as_ref(), clickhouse_writer.as_ref()) {
+        if let Some(journal) = journal_writer.as_ref() {
+            // Include frames accepted by the journal writer before replay
+            // begins, while retaining the journal's bounded queue semantics.
+            journal.sync().await?;
+        }
+        for stream in StreamId::ALL {
+            let outcome = writer.replay_journal(root, stream).await?;
+            eprintln!(
+                "hip3-feed: replayed ClickHouse stream {:?} (accepted={} rejected={} checkpoint_advanced={})",
+                stream, outcome.accepted, outcome.rejected, outcome.checkpoint_advanced
+            );
+        }
+    }
+
+    let mut sinks: Vec<Arc<dyn JournalSink>> = Vec::new();
+    if let Some(writer) = journal_writer.as_ref() {
+        sinks.push(writer.clone());
+    }
+    if let Some(writer) = clickhouse_writer.as_ref() {
+        sinks.push(Arc::new(ClickHouseSink(writer.clone())));
+    }
+    if !sinks.is_empty() {
+        runtime.set_journal_sink(Some(Arc::new(CompositeSink(sinks))));
+    }
 
     let fanout = FeedEventFanout::new(config.trade_ring_capacity);
     let initial_symbols = hip3_types::FeedEvent::SymbolsSnapshot {
@@ -94,20 +209,17 @@ async fn run() -> Result<(), StartupError> {
     fanout.set_snapshot_hook(move |_| vec![initial_symbols.clone()]);
 
     let listener = TcpListener::bind((config.listen_host.as_str(), config.listen_port)).await?;
-    eprintln!("hip3-feed: TCP server listening on {}", listener.local_addr()?);
+    eprintln!(
+        "hip3-feed: TCP server listening on {}",
+        listener.local_addr()?
+    );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_fanout = fanout.clone();
-    let server_task = tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
+    let server_task =
+        tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
 
     let result = if config.live {
-        tokio::select! {
-            result = run_live(&config, &discovery, &mut runtime, fanout.clone()) => result,
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(StartupError::Io)?;
-                eprintln!("hip3-feed: shutdown signal received");
-                Ok(())
-            }
-        }
+        run_live(&config, &discovery, &mut runtime, fanout.clone(), clickhouse_writer.as_deref()).await
     } else {
         eprintln!("hip3-feed: live transport disabled (set HL_FEED_LIVE=true to connect)");
         tokio::signal::ctrl_c().await.map_err(StartupError::Io)?;
@@ -121,13 +233,26 @@ async fn run() -> Result<(), StartupError> {
         Err(error) => eprintln!("hip3-feed: TCP server task failed: {error}"),
     }
 
+    runtime.set_journal_sink(None);
     if let Some(writer) = journal_writer {
-        runtime.set_journal_sink(None);
         if let Ok(writer) = Arc::try_unwrap(writer) {
             writer.flush().await.map_err(StartupError::Journal)?;
             writer.shutdown().await.map_err(StartupError::Journal)?;
         } else {
-            eprintln!("hip3-feed: journal writer still referenced; queue flush delegated to its task");
+            eprintln!("hip3-feed: local journal writer still referenced; queue flush delegated to its task");
+        }
+    }
+    if let Some(writer) = clickhouse_writer {
+        if let Ok(writer) = Arc::try_unwrap(writer) {
+            let stats = writer.shutdown().await?;
+            eprintln!(
+                "hip3-feed: ClickHouse persistence stopped (written={} failed={} dropped={})",
+                stats.written, stats.failed, stats.dropped
+            );
+        } else {
+            eprintln!(
+                "hip3-feed: ClickHouse writer still referenced; queue flush delegated to its task"
+            );
         }
     }
 
@@ -135,67 +260,778 @@ async fn run() -> Result<(), StartupError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SlotId { Global, Market }
+
+enum SlotCommand {
+    Desired(BTreeSet<SubscriptionKey>),
+    Stop,
+}
+
+enum SlotEvent {
+    Frame(hip3_feed_ws::DecodedFrame),
+    Refresh(hip3_feed_ws::RefreshReport),
+    Reconnected,
+}
+const MAX_REJECTED_SUBSCRIPTION_RETRIES: u32 = 3;
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug)]
+struct RejectedSubscription {
+    reason: String,
+    attempts: u32,
+    next_retry: tokio::time::Instant,
+}
+
+fn retry_delay(initial: Duration, maximum: Duration, attempt: u32) -> Duration {
+    let initial = initial.max(MIN_RETRY_DELAY);
+    let maximum = maximum.max(initial);
+    (0..attempt.saturating_sub(1)).fold(initial, |delay, _| bounded_backoff(delay, maximum))
+}
+
+async fn send_slot_requests(
+    runner: &mut LiveWebSocketRunner,
+    keys: impl IntoIterator<Item = SubscriptionKey>,
+    subscribe: bool,
+) -> Result<hip3_feed_ws::RefreshReport, hip3_feed_ws::LiveWebSocketError> {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    let requests = keys.iter().map(|key| {
+        if subscribe { encode_subscription_request(key) }
+        else { hip3_feed_ws::encode_unsubscribe_request(key) }
+    }).collect::<Result<Vec<_>, _>>().map_err(|error| hip3_feed_ws::LiveWebSocketError::Send(error.to_string()))?;
+    runner.run(requests).await?;
+    Ok(if subscribe {
+        hip3_feed_ws::RefreshReport { subscribed: keys, unsubscribed: Vec::new() }
+    } else {
+        hip3_feed_ws::RefreshReport { subscribed: Vec::new(), unsubscribed: keys }
+    })
+}
+
+type BufferedInbound = (LiveWebSocketEvent, Option<String>);
+
+const MAX_INITIAL_DIAGNOSTIC_CHARS: usize = 512;
+
+fn bounded_initial_diagnostic(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut bounded = chars.by_ref().take(MAX_INITIAL_DIAGNOSTIC_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+fn initial_close_detail(info: &hip3_feed_ws::CloseInfo) -> String {
+    format!(
+        "code={:?} reason={:?}",
+        info.code,
+        info.reason.as_deref().map(bounded_initial_diagnostic)
+    )
+}
+
+fn format_initial_subscription_progress(
+    slot: SlotId,
+    sent: usize,
+    total: usize,
+    inbound_serviced: usize,
+) -> String {
+    format!("{slot:?} initial subscription progress sent={sent}/{total} inbound_serviced={inbound_serviced}")
+}
+
+
+fn initial_subscription_failure_phase(
+    error: &hip3_feed_ws::LiveWebSocketError,
+) -> &'static str {
+    match error {
+        hip3_feed_ws::LiveWebSocketError::Send(_) => "send",
+        hip3_feed_ws::LiveWebSocketError::Closed => "close",
+        _ => "receive",
+    }
+}
+
+struct InitialSubscriptionFailureContext<'a> {
+    slot: SlotId,
+    request_index: usize,
+    request_total: usize,
+    key: &'a SubscriptionKey,
+    phase: &'a str,
+    error: &'a hip3_feed_ws::LiveWebSocketError,
+    raw: Option<&'a str>,
+    close: Option<&'a hip3_feed_ws::CloseInfo>,
+}
+
+fn log_initial_subscription_failure(context: InitialSubscriptionFailureContext<'_>) {
+    let raw = context.raw.map(bounded_initial_diagnostic);
+    let close = context.close.map(initial_close_detail);
+    eprintln!(
+        "hip3-feed: {:?} initial subscription failure phase={} index={}/{} key={:?} error={}; raw={:?} close={:?}",
+        context.slot,
+        context.phase,
+        context.request_index,
+        context.request_total,
+        context.key,
+        context.error,
+        raw,
+        close
+    );
+}
+
+async fn receive_initial_subscription_event(
+    slot: SlotId,
+    request_index: usize,
+    request_total: usize,
+    key: &SubscriptionKey,
+    runner: &mut LiveWebSocketRunner,
+    last_close: &mut Option<hip3_feed_ws::CloseInfo>,
+) -> Result<(LiveWebSocketEvent, Option<String>), hip3_feed_ws::LiveWebSocketError> {
+    let event = match runner.next().await {
+        Ok(Some(event)) => event,
+        Ok(None) => {
+            let raw = runner.take_last_text();
+            let error = hip3_feed_ws::LiveWebSocketError::Receive(
+                "websocket ended while sending initial subscriptions".to_owned(),
+            );
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total,
+                key,
+                phase: "close",
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+        Err(error) => {
+            let raw = runner.take_last_text();
+            let phase = initial_subscription_failure_phase(&error);
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total,
+                key,
+                phase,
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+    };
+    let raw = runner.take_last_text();
+    if let LiveWebSocketEvent::Close(info) = &event {
+        *last_close = Some(info.clone());
+        let error = hip3_feed_ws::LiveWebSocketError::Receive(format!(
+            "websocket closed while sending initial subscriptions: {}",
+            initial_close_detail(info)
+        ));
+        log_initial_subscription_failure(InitialSubscriptionFailureContext {
+            slot,
+            request_index,
+            request_total,
+            key,
+            phase: "close",
+            error: &error,
+            raw: raw.as_deref(),
+            close: Some(info),
+        });
+    }
+    Ok((event, raw))
+}
+
+/// Pace the initial subscription set while giving the peer a chance to send
+/// frames between every request. The reservation is made before waiting, so
+/// this preserves the configured limiter schedule even when inbound traffic
+/// arrives during the wait.
+async fn send_slot_requests_interleaved(
+    slot: SlotId,
+    runner: &mut LiveWebSocketRunner,
+    keys: impl IntoIterator<Item = SubscriptionKey>,
+    subscribe: bool,
+) -> Result<(hip3_feed_ws::RefreshReport, Vec<BufferedInbound>), hip3_feed_ws::LiveWebSocketError> {
+    let keys = keys.into_iter().collect::<Vec<_>>();
+    let requests = keys
+        .iter()
+        .map(|key| {
+            if subscribe {
+                encode_subscription_request(key)
+            } else {
+                hip3_feed_ws::encode_unsubscribe_request(key)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| hip3_feed_ws::LiveWebSocketError::Send(error.to_string()))?;
+    let mut inbound = Vec::new();
+    let mut last_close = None;
+    let mut sent_since_poll = 0;
+    let request_count = requests.len();
+    for (index, request) in requests.into_iter().enumerate() {
+        let request_index = index + 1;
+        let key = &keys[index];
+        let deadline = tokio::time::Instant::now() + runner.reserve_subscription_request();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                event = receive_initial_subscription_event(
+                    slot,
+                    request_index,
+                    request_count,
+                    key,
+                    runner,
+                    &mut last_close,
+                ) => match event {
+                    Ok(event) => inbound.push(event),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Err(error) = runner.websocket_mut().send_text(request).await {
+            let raw = runner.take_last_text();
+            let phase = initial_subscription_failure_phase(&error);
+            log_initial_subscription_failure(InitialSubscriptionFailureContext {
+                slot,
+                request_index,
+                request_total: request_count,
+                key,
+                phase,
+                error: &error,
+                raw: raw.as_deref(),
+                close: last_close.as_ref(),
+            });
+            return Err(error);
+        }
+        sent_since_poll += 1;
+        if sent_since_poll < INITIAL_INTERLEAVE_BATCH_SIZE {
+            continue;
+        }
+        sent_since_poll = 0;
+
+        // Poll once after each bounded batch even when the limiter permits an
+        // immediate request. This prevents writes from starving the reader.
+        tokio::select! {
+            biased;
+            event = receive_initial_subscription_event(
+                slot,
+                request_index,
+                request_count,
+                key,
+                runner,
+                &mut last_close,
+            ) => match event {
+                Ok(event) => inbound.push(event),
+                Err(error) => return Err(error),
+            },
+            _ = tokio::task::yield_now() => {}
+        }
+        let sent = index + 1;
+        if sent % 32 == 0 || sent == request_count {
+            eprintln!(
+                "hip3-feed: {}",
+                format_initial_subscription_progress(slot, sent, request_count, inbound.len())
+            );
+        }
+    }
+    let report = if subscribe {
+        hip3_feed_ws::RefreshReport { subscribed: keys, unsubscribed: Vec::new() }
+    } else {
+        hip3_feed_ws::RefreshReport { subscribed: Vec::new(), unsubscribed: keys }
+    };
+    Ok((report, inbound))
+}
+
+fn ack_market(raw_coin: &str, active_context: bool) -> Option<MarketKey> {
+    if raw_coin.trim() != raw_coin
+        || raw_coin.is_empty()
+        || raw_coin.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    match raw_coin.split_once(':') {
+        Some((dex, coin)) if !dex.is_empty() && !coin.is_empty() && !coin.contains(':') => {
+            Some(MarketKey::hip3_perp(dex.to_owned(), coin.to_owned()))
+        }
+        Some(_) => None,
+        None if !active_context && raw_coin.starts_with('@') => {
+            Some(MarketKey::spot(raw_coin.to_owned()))
+        }
+        None if !raw_coin.starts_with('@') => Some(MarketKey::primary_perp(raw_coin.to_owned())),
+        None => None,
+    }
+}
+
+fn ack_key(raw: &str) -> Option<SubscriptionKey> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = value.get("data")?;
+    let subscription = data.get("subscription")?.as_object()?;
+    match subscription.get("type")?.as_str()? {
+        "allMids" => {
+            let dex = match subscription.get("dex") {
+                None => None,
+                Some(serde_json::Value::String(value))
+                    if !value.trim().is_empty() && !value.contains(':') =>
+                {
+                    Some(value.clone())
+                }
+                _ => return None,
+            };
+            if subscription.len() != if dex.is_some() { 2 } else { 1 } {
+                return None;
+            }
+            Some(SubscriptionKey::global(FeedChannel::AllMids { dex }))
+        }
+        "allDexsAssetCtxs" if subscription.len() == 1 => {
+            Some(SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs))
+        }
+        "activeAssetCtx" | "l2Book" | "trades" => {
+            let channel_name = subscription.get("type")?.as_str()?;
+            let market = ack_market(
+                subscription.get("coin")?.as_str()?,
+                channel_name == "activeAssetCtx",
+            )?;
+            let channel = match channel_name {
+                "activeAssetCtx" => FeedChannel::ActiveAssetCtx,
+                "l2Book" => FeedChannel::L2Book,
+                "trades" => FeedChannel::Trades,
+                _ => return None,
+            };
+            Some(SubscriptionKey::market(market, channel))
+        }
+        _ => None,
+    }
+}
+
+fn log_inbound_websocket_error(
+    slot: SlotId,
+    error: &hip3_feed_ws::LiveWebSocketError,
+    runner: &mut LiveWebSocketRunner,
+) {
+    let Some(raw) = runner.take_last_text() else {
+        eprintln!("hip3-feed: {slot:?} websocket transport error: {error}; raw inbound frame unavailable");
+        return;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    let channel = value
+        .as_ref()
+        .and_then(|value| value.get("channel"))
+        .and_then(serde_json::Value::as_str);
+    let key = (channel == Some("subscriptionResponse")).then(|| ack_key(&raw)).flatten();
+    eprintln!(
+        "hip3-feed: {slot:?} websocket transport/decode error: {error}; channel={channel:?} key={key:?} raw={raw:?}"
+    );
+}
+
+struct SubscriptionFrameContext<'a> {
+    desired: &'a BTreeSet<SubscriptionKey>,
+    sent: &'a BTreeSet<SubscriptionKey>,
+    acknowledged: &'a mut BTreeSet<SubscriptionKey>,
+    rejected: &'a mut BTreeMap<SubscriptionKey, RejectedSubscription>,
+    rejection_seen: &'a mut bool,
+    reconnect_initial: Duration,
+    reconnect_max: Duration,
+}
+
+fn process_subscription_frame(
+    slot: SlotId,
+    frame: &hip3_feed_ws::DecodedFrame,
+    raw: Option<String>,
+    context: &mut SubscriptionFrameContext<'_>,
+) -> bool {
+    if frame.channel != "subscriptionResponse" {
+        return false;
+    }
+    let Some(raw) = raw else {
+        return false;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    let key = ack_key(&raw);
+    let data = value.as_ref().and_then(|value| value.get("data"));
+    let method = data
+        .and_then(|data| data.get("method"))
+        .and_then(serde_json::Value::as_str);
+    let success = data
+        .and_then(|data| {
+            data.get("success")
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| data.get("ok").and_then(serde_json::Value::as_bool))
+        })
+        .unwrap_or_else(|| {
+            data.and_then(|data| data.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .map(|status| {
+                    !matches!(
+                        status.to_ascii_lowercase().as_str(),
+                        "error" | "rejected" | "failed"
+                    )
+                })
+                .unwrap_or(true)
+        });
+    if !success {
+        let reason = data
+            .and_then(|data| {
+                data.get("error")
+                    .or_else(|| data.get("reason"))
+                    .or_else(|| data.get("status"))
+            })
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            })
+            .unwrap_or_else(|| "subscription rejected".to_owned());
+        eprintln!(
+            "hip3-feed: {slot:?} subscriptionResponse rejected method={} key={:?} reason={} raw={raw}",
+            method.unwrap_or("<missing>"),
+            key,
+            reason
+        );
+        if method == Some("subscribe") {
+            if let Some(key) = key.filter(|key| context.desired.contains(key)) {
+                let attempts = context.rejected.get(&key).map(|state| state.attempts).unwrap_or(1);
+                context.rejected.insert(
+                    key,
+                    RejectedSubscription {
+                        reason,
+                        attempts,
+                        next_retry: tokio::time::Instant::now()
+                            + retry_delay(context.reconnect_initial, context.reconnect_max, attempts),
+                    },
+                );
+                *context.rejection_seen = true;
+                return attempts >= MAX_REJECTED_SUBSCRIPTION_RETRIES;
+            }
+        }
+    } else if let Some(key) = key {
+        if method == Some("subscribe") {
+            context.acknowledged.insert(key.clone());
+            context.rejected.remove(&key);
+            if context.rejected.is_empty() {
+                *context.rejection_seen = false;
+            }
+        } else if method == Some("unsubscribe") && !context.sent.contains(&key) {
+            context.acknowledged.remove(&key);
+        }
+    }
+    false
+}
+
+async fn run_slot(
+    slot: SlotId,
+    config: LiveWebSocketConfig,
+    mut desired: BTreeSet<SubscriptionKey>,
+    mut commands: mpsc::Receiver<SlotCommand>,
+    events: mpsc::Sender<SlotEvent>,
+    reconnect_initial: Duration,
+    reconnect_max: Duration,
+) {
+    let reconnect_initial = reconnect_initial.max(MIN_RETRY_DELAY);
+    let mut reconnect_delay = reconnect_initial;
+    let mut connected_once = false;
+    loop {
+        let mut runner = loop {
+            tokio::select! {
+                result = LiveWebSocketRunner::connect(config.clone()) => {
+                    match result {
+                        Ok(runner) => {
+                            if connected_once && events.send(SlotEvent::Reconnected).await.is_err() {
+                                return;
+                            }
+                            connected_once = true;
+                            break runner;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "hip3-feed: {slot:?} websocket connect failed: {error}; retrying in {reconnect_delay:?}"
+                            );
+                            let retry_sleep = tokio::time::sleep(reconnect_delay);
+                            tokio::pin!(retry_sleep);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut retry_sleep => break,
+                                    command = commands.recv() => match command {
+                                        Some(SlotCommand::Desired(next)) => desired = next,
+                                        Some(SlotCommand::Stop) | None => return,
+                                    }
+                                }
+                            }
+                            reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
+                        }
+                    }
+                }
+                command = commands.recv() => match command {
+                    Some(SlotCommand::Desired(next)) => desired = next,
+                    Some(SlotCommand::Stop) | None => return,
+                }
+            }
+        };
+
+        let mut sent = desired.clone();
+        let mut acknowledged = BTreeSet::new();
+        let mut rejected = BTreeMap::<SubscriptionKey, RejectedSubscription>::new();
+        let mut rejection_seen = false;
+        let mut initial_rejection_exhausted = false;
+        match send_slot_requests_interleaved(slot, &mut runner, desired.clone(), true).await {
+            Ok((report, inbound)) => {
+                eprintln!(
+                    "hip3-feed: {slot:?} initial subscription batch sent={} inbound_serviced={}",
+                    report.subscribed.len(),
+                    inbound.len()
+                );
+                if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                    return;
+                }
+                for (event, raw) in inbound {
+                    if let LiveWebSocketEvent::Frame(frame) = event {
+                        let mut context = SubscriptionFrameContext {
+                            desired: &desired,
+                            sent: &sent,
+                            acknowledged: &mut acknowledged,
+                            rejected: &mut rejected,
+                            rejection_seen: &mut rejection_seen,
+                            reconnect_initial,
+                            reconnect_max,
+                        };
+                        initial_rejection_exhausted |=
+                            process_subscription_frame(slot, &frame, raw, &mut context);
+                        if events.send(SlotEvent::Frame(*frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "hip3-feed: {slot:?} initial subscription failed: {error}; retrying in {reconnect_delay:?}"
+                );
+                let retry_sleep = tokio::time::sleep(reconnect_delay);
+                tokio::pin!(retry_sleep);
+                loop {
+                    tokio::select! {
+                        _ = &mut retry_sleep => break,
+                        command = commands.recv() => match command {
+                            Some(SlotCommand::Desired(next)) => desired = next,
+                            Some(SlotCommand::Stop) | None => return,
+                        }
+                    }
+                }
+                reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
+                continue;
+            }
+        }
+        loop {
+            if initial_rejection_exhausted {
+                break;
+            }
+            // A rejected request is retried on this connection after a bounded
+            // delay. Keeping the socket alive lets all other channels continue
+            // delivering data while the failed channel recovers.
+            let retry_deadline = rejected
+                .values()
+                .map(|state| state.next_retry)
+                .min()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
+            let retry_sleep = tokio::time::sleep_until(retry_deadline);
+            tokio::pin!(retry_sleep);
+            tokio::select! {
+                _ = &mut retry_sleep => {
+                    let now = tokio::time::Instant::now();
+                    let retry_keys = rejected
+                        .iter()
+                        .filter(|(_, state)| state.next_retry <= now)
+                        .map(|(key, _)| key.clone())
+                        .collect::<Vec<_>>();
+                    let mut exhausted = false;
+                    for key in retry_keys {
+                        let Some(state) = rejected.get(&key) else { continue };
+                        if state.attempts >= MAX_REJECTED_SUBSCRIPTION_RETRIES {
+                            eprintln!(
+                                "hip3-feed: {slot:?} subscription retry budget exhausted key={key:?} reason={}",
+                                state.reason
+                            );
+                            exhausted = true;
+                            break;
+                        }
+                        let attempt = state.attempts.saturating_add(1);
+                        eprintln!(
+                            "hip3-feed: {slot:?} retrying rejected subscription key={key:?} attempt={attempt}/{MAX_REJECTED_SUBSCRIPTION_RETRIES}"
+                        );
+                        if let Some(state) = rejected.get_mut(&key) {
+                            state.attempts = attempt;
+                            state.next_retry = now + retry_delay(reconnect_initial, reconnect_max, attempt);
+                        }
+                        match send_slot_requests(&mut runner, [key.clone()], true).await {
+                            Ok(report) => {
+                                if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "hip3-feed: {slot:?} rejected subscription retry transport error key={key:?}: {error}"
+                                );
+                                exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if exhausted {
+                        break;
+                    }
+                }
+                command = commands.recv() => match command {
+                    Some(SlotCommand::Desired(next)) => {
+                        let removed = sent.difference(&next).cloned().collect::<Vec<_>>();
+                        let added = next.difference(&sent).cloned().collect::<Vec<_>>();
+                        desired = next.clone();
+                        rejected.retain(|key, _| next.contains(key));
+                        let mut report = hip3_feed_ws::RefreshReport::default();
+                        match send_slot_requests(&mut runner, removed, false).await {
+                            Ok(part) => report.unsubscribed.extend(part.unsubscribed),
+                            Err(error) => {
+                                eprintln!("hip3-feed: {slot:?} unsubscribe update failed: {error}");
+                                break;
+                            }
+                        }
+                        match send_slot_requests(&mut runner, added.clone(), true).await {
+                            Ok(part) => report.subscribed.extend(part.subscribed),
+                            Err(error) => {
+                                eprintln!("hip3-feed: {slot:?} subscribe update failed: {error}");
+                                break;
+                            }
+                        }
+                        sent.retain(|key| next.contains(key));
+                        sent.extend(added);
+                        acknowledged.retain(|key| next.contains(key));
+                        if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(SlotCommand::Stop) | None => {
+                        let _ = runner.websocket_mut().close().await;
+                        return;
+                    }
+                },
+                inbound = runner.next() => match inbound {
+                    Ok(Some(LiveWebSocketEvent::Frame(frame))) => {
+                        let raw = (frame.channel == "subscriptionResponse")
+                            .then(|| runner.take_last_text())
+                            .flatten();
+                        let mut context = SubscriptionFrameContext {
+                            desired: &desired,
+                            sent: &sent,
+                            acknowledged: &mut acknowledged,
+                            rejected: &mut rejected,
+                            rejection_seen: &mut rejection_seen,
+                            reconnect_initial,
+                            reconnect_max,
+                        };
+                        let exhausted = process_subscription_frame(slot, &frame, raw, &mut context);
+                        if !rejection_seen {
+                            reconnect_delay = reconnect_initial;
+                        }
+                        if events.send(SlotEvent::Frame(*frame)).await.is_err() {
+                            return;
+                        }
+                        if exhausted {
+                            eprintln!(
+                                "hip3-feed: {slot:?} escalating rejected subscription to reconnect after {MAX_REJECTED_SUBSCRIPTION_RETRIES} attempts"
+                            );
+                            break;
+                        }
+                    }
+                    Ok(Some(LiveWebSocketEvent::Ping(_))) | Ok(Some(LiveWebSocketEvent::Pong(_))) => {}
+                    Ok(Some(LiveWebSocketEvent::Close(info))) => {
+                        eprintln!(
+                            "hip3-feed: {slot:?} websocket closed code={:?} reason={:?}",
+                            info.code, info.reason
+                        );
+                        break;
+                    }
+                    Ok(None) => {
+                        eprintln!("hip3-feed: {slot:?} websocket ended without CloseInfo");
+                        break;
+                    }
+                    Err(error) => {
+                        log_inbound_websocket_error(slot, &error, &mut runner);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !rejection_seen {
+            reconnect_delay = reconnect_initial;
+        }
+        eprintln!("hip3-feed: {slot:?} websocket disconnected; reconnecting independently");
+        let retry_sleep = tokio::time::sleep(reconnect_delay);
+        tokio::pin!(retry_sleep);
+        loop {
+            tokio::select! {
+                _ = &mut retry_sleep => break,
+                command = commands.recv() => match command {
+                    Some(SlotCommand::Desired(next)) => desired = next,
+                    Some(SlotCommand::Stop) | None => return,
+                }
+            }
+        }
+        reconnect_delay = bounded_backoff(reconnect_delay, reconnect_max);
+    }
+}
+
+
 async fn run_live(
     config: &FeedConfig,
     discovery: &MetadataDiscovery<hip3_feed::HyperliquidInfoClient>,
     runtime: &mut FeedRuntime,
     fanout: FeedEventFanout,
+    clickhouse: Option<&ClickHouseWriter>,
 ) -> Result<(), RunError> {
-    let websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
-    let mut reconnect_delay = config.reconnect_backoff.initial;
-    let mut refresh = tokio::time::interval(config.metadata_refresh);
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The first discovery already happened before serving; do not immediately
-    // perform the same request again.
-    refresh.tick().await;
+    let mut websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
+    websocket_config.request_min_interval = config.ws_request_min_interval;
+    websocket_config.request_burst = config.ws_request_burst;
+    let (global_keys, market_keys) =
+        hip3_feed::orchestrator::partition_subscriptions(runtime.core().desired_subscriptions());
+    let (global_tx, global_rx) = mpsc::channel(8);
+    let (market_tx, market_rx) = mpsc::channel(8);
+    let (events_tx, mut events_rx) = mpsc::channel(4096);
+    let global_task = tokio::spawn(run_slot(
+        SlotId::Global,
+        websocket_config.clone(),
+        global_keys.clone(),
+        global_rx,
+        events_tx.clone(),
+        config.reconnect_backoff.initial,
+        config.reconnect_backoff.max,
+    ));
+    let market_task = tokio::spawn(run_slot(
+        SlotId::Market,
+        websocket_config,
+        market_keys.clone(),
+        market_rx,
+        events_tx,
+        config.reconnect_backoff.initial,
+        config.reconnect_backoff.max,
+    ));
+    let _ = global_tx.send(SlotCommand::Desired(global_keys)).await;
+    let _ = market_tx.send(SlotCommand::Desired(market_keys)).await;
 
-    loop {
-        eprintln!("hip3-feed: connecting websocket {}", websocket_config.url);
-        let mut runner = match LiveWebSocketRunner::connect(websocket_config.clone()).await {
-            Ok(runner) => runner,
-            Err(error) => {
-                eprintln!("hip3-feed: websocket connect failed: {error}; retrying in {:?}", reconnect_delay);
-                tokio::time::sleep(reconnect_delay).await;
-                reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
-                continue;
-            }
-        };
-
-        let desired = runtime.core().desired_subscriptions().iter().cloned().collect::<Vec<_>>();
-        let requests = desired
-            .iter()
-            .map(encode_subscription_request)
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Err(error) = runner.run(requests).await {
-            eprintln!("hip3-feed: initial websocket subscribe failed: {error}; reconnecting in {:?}", reconnect_delay);
-            runtime.record_reconnect();
-            tokio::time::sleep(reconnect_delay).await;
-            reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
-            continue;
-        }
-        eprintln!("hip3-feed: subscribed to {} channels", desired.len());
-        reconnect_delay = config.reconnect_backoff.initial;
-
+    let result = async {
+        let mut refresh = tokio::time::interval(config.metadata_refresh);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        refresh.tick().await;
         loop {
             tokio::select! {
-                inbound = runner.next() => {
-                    match inbound {
-                        Ok(Some(LiveWebSocketEvent::Frame(frame))) => {
-                            process_frame(*frame, runtime, &fanout)?;
-                        }
-                        Ok(Some(LiveWebSocketEvent::Ping(_))) | Ok(Some(LiveWebSocketEvent::Pong(_))) => {}
-                        Ok(Some(LiveWebSocketEvent::Close(info))) => {
-                            eprintln!("hip3-feed: websocket closed by peer code={:?} reason={:?}", info.code, info.reason);
-                            break;
-                        }
-                        Ok(None) => {
-                            eprintln!("hip3-feed: websocket ended; reconnecting");
-                            break;
-                        }
-                        Err(error) => {
-                            eprintln!("hip3-feed: websocket receive failed: {error}; reconnecting");
-                            break;
-                        }
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                    eprintln!("hip3-feed: shutdown signal received");
+                    break;
+                }
+                event = events_rx.recv() => {
+                    let Some(event) = event else { break };
+                    match event {
+                        SlotEvent::Frame(frame) => process_frame(frame, runtime, &fanout)?,
+                        SlotEvent::Refresh(report) => runtime.record_subscription_refresh(report),
+                        SlotEvent::Reconnected => runtime.record_reconnect(),
                     }
                 }
                 _ = refresh.tick() => {
@@ -204,35 +1040,33 @@ async fn run_live(
                     match outcome {
                         Ok(snapshot) => {
                             let received_at = now_ms();
+                            if let Some(writer) = clickhouse {
+                                writer.sync_instruments_from_metadata(&snapshot.database_symbols, received_at).await?;
+                            }
                             runtime.apply_metadata_snapshot(snapshot, received_at)?;
                             let after = runtime.core().desired_subscriptions();
-                            let unsubscribe = before.difference(after).map(hip3_feed_ws::encode_unsubscribe_request).collect::<Result<Vec<_>, _>>()?;
-                            let subscribe = after.difference(&before).map(encode_subscription_request).collect::<Result<Vec<_>, _>>()?;
-                            let unsubscribe_count = unsubscribe.len();
-                            let subscribe_count = subscribe.len();
-                            if !unsubscribe.is_empty() {
-                                if let Err(error) = runner.run(unsubscribe).await {
-                                    eprintln!("hip3-feed: metadata unsubscribe failed: {error}; reconnecting");
-                                    break;
-                                }
+                            let (global_before, market_before) = hip3_feed::orchestrator::partition_subscriptions(&before);
+                            let (global_after, market_after) = hip3_feed::orchestrator::partition_subscriptions(after);
+                            if global_before != global_after {
+                                let _ = global_tx.send(SlotCommand::Desired(global_after)).await;
                             }
-                            if !subscribe.is_empty() {
-                                if let Err(error) = runner.run(subscribe).await {
-                                    eprintln!("hip3-feed: metadata subscribe failed: {error}; reconnecting");
-                                    break;
-                                }
+                            if market_before != market_after {
+                                let _ = market_tx.send(SlotCommand::Desired(market_after)).await;
                             }
-                            eprintln!("hip3-feed: metadata refresh accepted ({} channels added, {} removed)", subscribe_count, unsubscribe_count);
                         }
                         Err(error) => eprintln!("hip3-feed: metadata refresh stale: {error}"),
                     }
                 }
             }
         }
-        runtime.record_reconnect();
-        tokio::time::sleep(reconnect_delay).await;
-        reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
-    }
+        Ok::<(), RunError>(())
+    }.await;
+
+    let _ = global_tx.send(SlotCommand::Stop).await;
+    let _ = market_tx.send(SlotCommand::Stop).await;
+    let _ = global_task.await;
+    let _ = market_task.await;
+    result
 }
 
 fn process_frame(
@@ -242,7 +1076,9 @@ fn process_frame(
 ) -> Result<(), RunError> {
     let received_at = now_ms();
     for item in normalize_frame(frame, runtime.registry(), received_at)? {
-        let Normalized::Event(event) = item else { continue };
+        let Normalized::Event(event) = item else {
+            continue;
+        };
         runtime.ingest(event.clone())?;
         fanout.try_publish(&event)?;
     }
@@ -279,8 +1115,13 @@ async fn serve_client(stream: TcpStream, fanout: FeedEventFanout) {
     let result = hip3_feed::writer_loop(receiver, stream).await;
     fanout.remove_client(client_id);
     match result {
-        Ok(stats) => eprintln!("hip3-feed: TCP client {client_id} ended after {} events", stats.written),
-        Err(ClientError::Write { source, .. }) => eprintln!("hip3-feed: TCP client {client_id} write failed: {source}"),
+        Ok(stats) => eprintln!(
+            "hip3-feed: TCP client {client_id} ended after {} events",
+            stats.written
+        ),
+        Err(ClientError::Write { source, .. }) => {
+            eprintln!("hip3-feed: TCP client {client_id} write failed: {source}")
+        }
     }
 }
 
@@ -289,5 +1130,21 @@ fn bounded_backoff(current: Duration, maximum: Duration) -> Duration {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod initial_subscription_diagnostics_tests {
+    use super::{format_initial_subscription_progress, SlotId};
+
+    #[test]
+    fn progress_format_is_deterministic() {
+        assert_eq!(
+            format_initial_subscription_progress(SlotId::Market, 32, 97, 4),
+            "Market initial subscription progress sent=32/97 inbound_serviced=4"
+        );
+    }
 }

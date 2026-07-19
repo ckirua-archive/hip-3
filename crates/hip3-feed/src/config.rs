@@ -103,6 +103,8 @@ pub struct FeedConfig {
     pub heartbeat_timeout: Duration,
     pub max_event_age: Duration,
     pub reconnect_backoff: ReconnectBackoff,
+    pub ws_request_min_interval: Duration,
+    pub ws_request_burst: usize,
     pub live: bool,
 }
 
@@ -128,6 +130,8 @@ impl Default for FeedConfig {
             heartbeat_timeout: Duration::from_secs(15),
             max_event_age: Duration::from_secs(30),
             reconnect_backoff: ReconnectBackoff::default(),
+            ws_request_min_interval: Duration::from_millis(50),
+            ws_request_burst: 1,
             live: false,
         }
     }
@@ -154,6 +158,8 @@ impl FeedConfig {
         if let Some(value) = get("HL_TRADE_RING_CAPACITY", &["HIP3_TRADE_RING_CAPACITY"]) { config.trade_ring_capacity = positive_number("HL_TRADE_RING_CAPACITY", value)?; }
         if let Some(value) = get("HL_HEARTBEAT_TIMEOUT_SECS", &["HL_HEARTBEAT_THRESHOLD_SECS", "HIP3_HEARTBEAT_TIMEOUT_SECS"]) { config.heartbeat_timeout = seconds("HL_HEARTBEAT_TIMEOUT_SECS", value)?; }
         if let Some(value) = get("HL_MAX_EVENT_AGE_SECS", &["HL_EVENT_AGE_THRESHOLD_SECS", "HIP3_MAX_EVENT_AGE_SECS"]) { config.max_event_age = seconds("HL_MAX_EVENT_AGE_SECS", value)?; }
+        if let Some(value) = get("HL_WS_REQUEST_INTERVAL_MS", &["HIP3_WS_REQUEST_INTERVAL_MS"]) { config.ws_request_min_interval = duration("HL_WS_REQUEST_INTERVAL_MS", value, DurationUnit::Milliseconds)?; }
+        if let Some(value) = get("HL_WS_REQUEST_BURST", &["HIP3_WS_REQUEST_BURST"]) { config.ws_request_burst = positive_number("HL_WS_REQUEST_BURST", value)?; }
         if let Some(value) = get("HL_RECONNECT_BACKOFF_MS", &["HIP3_RECONNECT_BACKOFF_MS"]) { config.reconnect_backoff.initial = duration("HL_RECONNECT_BACKOFF_MS", value, DurationUnit::Milliseconds)?; }
         if let Some(value) = get("HL_RECONNECT_BACKOFF_MAX_MS", &["HIP3_RECONNECT_BACKOFF_MAX_MS"]) { config.reconnect_backoff.max = duration("HL_RECONNECT_BACKOFF_MAX_MS", value, DurationUnit::Milliseconds)?; }
         if config.reconnect_backoff.max < config.reconnect_backoff.initial { return Err(ConfigError::InvalidValue { key: "HL_RECONNECT_BACKOFF_MAX_MS", value: config.reconnect_backoff.max.as_millis().to_string(), expected: "at least the initial backoff" }); }

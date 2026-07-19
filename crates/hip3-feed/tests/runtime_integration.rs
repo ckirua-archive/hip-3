@@ -1,6 +1,6 @@
 use hip3_feed::{
-    decode, normalize_frame, FeedRequest, FeedRequestEnvelope, FeedResponse, FeedResponseEnvelope,
-    FeedRuntime, MetadataSnapshot, MetadataSource, NormalizeError, Normalized,
+    decode, normalize_frame, partition_subscriptions, FeedRequest, FeedRequestEnvelope, FeedResponse,
+    FeedResponseEnvelope, FeedRuntime, MetadataSnapshot, MetadataSource, NormalizeError, Normalized,
 };
 use hip3_feed_ws::decode_frame;
 use hip3_journal::{JournalConfig, JournalWriter};
@@ -18,10 +18,14 @@ fn fixture_snapshot() -> MetadataSnapshot {
         MetadataSymbol::hip3_perp("xyz", "BTC", 0, 0, 3),
         MetadataSymbol::hip3_perp("flx", "ETH", 1, 0, 3),
     ];
+    let mut database_symbols = symbols.clone();
+    database_symbols.push(MetadataSymbol::primary_perp("BTC", 1, 3));
+    database_symbols.push(MetadataSymbol::spot("@200", 200, 2));
     let registry = SymbolRegistry::complete_universe(symbols.clone()).expect("complete fixture registry");
     MetadataSnapshot {
         registry,
         symbols,
+        database_symbols,
         source: MetadataSource {
             perp_dexs: json!([{ "name": "xyz" }, { "name": "flx" }]),
             primary_meta_and_asset_ctxs: json!([]),
@@ -50,6 +54,7 @@ fn ingest_json(runtime: &mut FeedRuntime, json_text: &str, received_at_ms: u64) 
 #[test]
 fn normalize_runtime_core_and_queue_update_complete_fixture() {
     let snapshot = fixture_snapshot();
+    assert!(snapshot.database_symbols.len() > snapshot.symbols.len());
     let registry = snapshot.registry.clone();
     let queue = hip3_journal::JournalQueue::new(16);
     let mut runtime = FeedRuntime::new(snapshot)
@@ -86,11 +91,11 @@ fn normalize_runtime_core_and_queue_update_complete_fixture() {
         &mut runtime,
         r#"{
             "channel":"activeAssetCtx",
-            "data":{"coin":"@107","time":1700000030,"ctx":{"markPx":"107.35","oraclePx":"107.30","funding":"0.0001"}}
+            "data":{"coin":"HYPE","time":1700000030,"ctx":{"markPx":"107.35","oraclePx":"107.30","funding":"0.0001"}}
         }"#,
         1700000031,
     );
-    assert!(active_ignored.is_empty(), "@107 activeAssetCtx should produce and apply a normalized event");
+    assert!(active_ignored.is_empty(), "HYPE activeAssetCtx should produce and apply a normalized event");
     let active_hype = ingest_json(
         &mut runtime,
         r#"{
@@ -139,8 +144,8 @@ fn normalize_runtime_core_and_queue_update_complete_fixture() {
     assert_eq!(runtime.core().asset_context(&hype).and_then(|ctx| ctx.mark_price), Some(hip3_types::Price::new(10735, 2)));
     assert_eq!(
         runtime.core().asset_context(&spot).and_then(|ctx| ctx.mark_price),
-        Some(hip3_types::Price::new(10735, 2)),
-        "@107 spot AssetContext mark price",
+        None,
+        "spot AssetContext remains absent because activeAssetCtx is perpetual-only",
     );
     assert_eq!(runtime.core().asset_context(&xyz_btc).and_then(|ctx| ctx.mark_price), Some(hip3_types::Price::new(12330, 2)));
 
@@ -254,4 +259,20 @@ fn protocol_named_messagepack_round_trips_and_rejects_unsupported_subscription()
         .validate(&registry)
         .expect_err("unsupported DEX subscription must be rejected");
     assert!(matches!(error, hip3_feed::RequestValidationError::UnsupportedMarket(_)));
+}
+
+#[test]
+fn complete_discovery_partitions_exact_channels_into_disjoint_slots() {
+    let desired = hip3_types::SubscriptionState::from_complete_registry(&fixture_snapshot().registry)
+        .desired()
+        .clone();
+    let (global, market) = partition_subscriptions(&desired);
+
+    assert_eq!(desired.len(), 15);
+    assert_eq!(global.len(), 4);
+    assert_eq!(market.len(), 11);
+    assert!(global.iter().all(|key| key.market.is_none()));
+    assert!(market.iter().all(|key| key.market.is_some()));
+    assert!(global.is_disjoint(&market));
+    assert_eq!(global.union(&market).cloned().collect::<std::collections::BTreeSet<_>>(), desired);
 }

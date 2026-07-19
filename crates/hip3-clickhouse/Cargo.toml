@@ -1,0 +1,16 @@
+[package]
+name = "hip3-clickhouse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hip3-types = { path = "../hip3-types" }
+hip3-journal = { path = "../hip3-journal" }
+reqwest.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
