@@ -207,10 +207,20 @@ fn encode_subscription(key: &SubscriptionKey) -> Result<Value, String> {
     match (&key.market, &key.channel) {
         (None, FeedChannel::AllMids { dex }) => {
             let mut value = json!({ "type": "allMids" });
-            if let Some(dex) = dex { value["dex"] = Value::String(dex.clone()); }
+            if let Some(dex) = dex {
+                if dex.trim().is_empty() || dex.contains(':') { return Err("allMids DEX is malformed".to_owned()); }
+                value["dex"] = Value::String(dex.clone());
+            }
             Ok(value)
         }
         (None, FeedChannel::AllDexsAssetCtxs) => Ok(json!({ "type": "allDexsAssetCtxs" })),
+        (Some(market), FeedChannel::ActiveAssetCtx) => {
+            market.validate().map_err(|e| e.to_string())?;
+            if !market.is_primary_perp() && !market.is_hip3() {
+                return Err("activeAssetCtx requires an active perpetual market".to_owned());
+            }
+            Ok(json!({ "type": "activeAssetCtx", "coin": market.canonical_name() }))
+        }
         (Some(market), FeedChannel::L2Book) | (Some(market), FeedChannel::Trades) => {
             market.validate().map_err(|e| e.to_string())?;
             let channel = if matches!(key.channel, FeedChannel::L2Book) { "l2Book" } else { "trades" };
@@ -224,24 +234,45 @@ fn decode_subscription(value: &Value) -> Option<SubscriptionKey> {
     let object = value.as_object()?;
     match object.get("type")?.as_str()? {
         "allMids" => {
-            let dex = object.get("dex").and_then(Value::as_str).map(str::to_owned);
+            let dex = match object.get("dex") {
+                None => None,
+                Some(Value::String(value)) if !value.trim().is_empty() && !value.contains(':') => Some(value.clone()),
+                _ => return None,
+            };
             if object.len() != if dex.is_some() { 2 } else { 1 } { return None; }
             Some(SubscriptionKey::global(FeedChannel::AllMids { dex }))
         }
         "allDexsAssetCtxs" if object.len() == 1 => Some(SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs)),
+        "activeAssetCtx" => decode_market(object, FeedChannel::ActiveAssetCtx),
         "l2Book" => decode_market(object, FeedChannel::L2Book),
         "trades" => decode_market(object, FeedChannel::Trades),
         _ => None,
     }
 }
+
 fn decode_market(object: &serde_json::Map<String, Value>, channel: FeedChannel) -> Option<SubscriptionKey> {
     if object.len() != 2 { return None; }
-    let coin = object.get("coin")?.as_str()?.to_owned();
-    if coin.is_empty() { return None; }
-    let market = if let Some((dex, coin)) = coin.split_once(':') {
-        if dex.is_empty() || coin.is_empty() { return None; }
-        MarketKey::hip3_perp(dex.to_owned(), coin.to_owned())
-    } else if coin.starts_with('@') { MarketKey::spot(coin) } else { MarketKey::primary_perp(coin) };
+    let coin = object.get("coin")?.as_str()?;
+    let market = decode_market_name(coin, matches!(channel, FeedChannel::ActiveAssetCtx))?;
     Some(SubscriptionKey::market(market, channel))
 }
+
+/// Parse the canonical wire identity.  In particular, a HIP-3 market must
+/// always carry `dex:coin`; accepting a bare coin here would silently map a
+/// HIP-3 acknowledgement to the primary perp with the same symbol.
+fn decode_market_name(coin: &str, active_context: bool) -> Option<MarketKey> {
+    if coin.trim() != coin || coin.is_empty() || coin.chars().any(char::is_whitespace) { return None; }
+    let market = match coin.split_once(':') {
+        Some((dex, name)) if !dex.is_empty() && !name.is_empty() && !name.contains(':') => {
+            MarketKey::hip3_perp(dex.to_owned(), name.to_owned())
+        }
+        Some(_) => return None,
+        None if !active_context && coin.starts_with('@') => MarketKey::spot(coin.to_owned()),
+        None if !coin.starts_with('@') => MarketKey::primary_perp(coin.to_owned()),
+        None => return None,
+    };
+    if active_context && !market.is_primary_perp() && !market.is_hip3() { return None; }
+    market.validate().ok().filter(|_| market.canonical_name() == coin).map(|_| market)
+}
+
 fn value_reason(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }

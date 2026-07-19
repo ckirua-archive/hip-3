@@ -275,8 +275,10 @@ dependencies = [
 name = "hip3-clickhouse"
 version = "0.1.0"
 dependencies = [
+ "hip3-journal",
  "hip3-types",
  "reqwest",
+ "rmp-serde",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

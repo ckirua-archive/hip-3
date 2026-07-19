@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
 use hip3_types::{AssetId, FeedEvent, JournalRecord, MetadataSymbol, RegistrySnapshot};
+use hip3_journal::{JournalCursor, JournalReplay, StreamId};
+use serde::Deserialize;
+use serde_json::Value;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::Client;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -12,12 +18,33 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 mod projection;
+const REPLAY_MAX_ATTEMPTS: usize = 3;
+const REPLAY_RETRY_DELAY: Duration = Duration::from_millis(25);
 use projection::{project_event, ProjectionRow};
 
 pub const DEFAULT_DATABASE: &str = "hyperliquid";
 const TABLE: &str = "feed_events";
 const DEFAULT_BATCH_SIZE: usize = 256;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Durable position recorded for a journal stream. Offsets are frame-header
+/// offsets and are only advanced after the corresponding sink batch succeeds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplayCheckpoint {
+    pub stream: String,
+    pub day: u32,
+    pub offset: u64,
+    pub event_id: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReplayBatchOutcome {
+    pub accepted: usize,
+    pub rejected: usize,
+    pub checkpoint_advanced: bool,
+}
+
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClickHouseConfig {
@@ -89,6 +116,7 @@ impl ClickHouseConfig {
         }
     }
 }
+
 fn positive_env(name: &'static str, default: usize) -> Result<usize, ClickHouseConfigError> {
     let value = env::var(name)
         .ok()
@@ -106,6 +134,27 @@ fn positive_env(name: &'static str, default: usize) -> Result<usize, ClickHouseC
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ClickHouseStats {
+    pub enqueued: u64,
+    pub written: u64,
+    pub failed: u64,
+    pub dropped: u64,
+    pub retried: u64,
+    pub dead_lettered: u64,
+    pub checkpoints_advanced: u64,
+}
+
+struct SharedStats {
+    enqueued: AtomicU64,
+    written: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
+    retried: AtomicU64,
+    dead_lettered: AtomicU64,
+    checkpoints_advanced: AtomicU64,
+}
+
 #[derive(Debug, Error)]
 pub enum ClickHouseError {
     #[error("ClickHouse HTTP request failed: {0}")]
@@ -115,6 +164,10 @@ pub enum ClickHouseError {
         status: reqwest::StatusCode,
         body: String,
     },
+    #[error("journal replay decode failed: {0}")]
+    ReplayDecode(String),
+    #[error("journal replay checkpoint response was invalid: {0}")]
+    ReplayCheckpoint(String),
     #[error("invalid metadata for instrument {instrument}: {reason}")]
     InvalidMetadata {
         instrument: String,
@@ -124,20 +177,6 @@ pub enum ClickHouseError {
     Task(#[from] tokio::task::JoinError),
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ClickHouseStats {
-    pub enqueued: u64,
-    pub written: u64,
-    pub failed: u64,
-    pub dropped: u64,
-}
-
-struct SharedStats {
-    enqueued: AtomicU64,
-    written: AtomicU64,
-    failed: AtomicU64,
-    dropped: AtomicU64,
-}
 
 impl SharedStats {
     fn snapshot(&self) -> ClickHouseStats {
@@ -146,6 +185,9 @@ impl SharedStats {
             written: self.written.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            retried: self.retried.load(Ordering::Relaxed),
+            dead_lettered: self.dead_lettered.load(Ordering::Relaxed),
+            checkpoints_advanced: self.checkpoints_advanced.load(Ordering::Relaxed),
         }
     }
 }
@@ -184,6 +226,9 @@ impl ClickHouseWriter {
             written: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            retried: AtomicU64::new(0),
+            dead_lettered: AtomicU64::new(0),
+            checkpoints_advanced: AtomicU64::new(0),
         });
         let worker_client = client.clone();
         let worker_config = config.clone();
@@ -252,7 +297,6 @@ impl ClickHouseWriter {
             .collect::<Result<Vec<_>, ClickHouseError>>()?;
         insert_rows(&self.client, &self.config, "instruments", &rows).await
     }
-
     pub async fn shutdown(mut self) -> Result<ClickHouseStats, ClickHouseError> {
         let stats = Arc::clone(&self.stats);
         drop(self.tx);
@@ -262,11 +306,13 @@ impl ClickHouseWriter {
         }
         Ok(stats.snapshot())
     }
+
 }
 
 impl ClickHouseWriter {
     pub fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> bool {
-        let raw = EventRow::from_record(&record);
+        let event_id = event_id_for_record(&record);
+        let raw = EventRow::from_record_with_id(&record, event_id.clone());
         let raw = match serde_json::to_string(&raw) {
             Ok(row) => row,
             Err(_) => return false,
@@ -294,26 +340,154 @@ impl ClickHouseWriter {
             permits
                 .next()
                 .expect("reserved projection row")
-                .send(QueuedRow { table, row });
+                .send(QueuedRow {
+                    table,
+                    row: row_with_event_id(row, &event_id),
+                });
         }
         self.stats
             .enqueued
             .fetch_add(row_count as u64, Ordering::Relaxed);
         true
     }
-}
+    /// Replay all complete journal frames for one stream, retaining only a
+    /// bounded batch in memory and acknowledging each frame durably.
+    pub async fn replay_journal(
+        &self,
+        root: impl AsRef<Path>,
+        stream: StreamId,
+    ) -> Result<ReplayBatchOutcome, ClickHouseError> {
+        let root = root.as_ref().to_path_buf();
+        let mut total = ReplayBatchOutcome::default();
+        loop {
+            let outcome = self.replay_journal_batch(&root, stream).await?;
+            total.accepted += outcome.accepted;
+            total.rejected += outcome.rejected;
+            total.checkpoint_advanced |= outcome.checkpoint_advanced;
+            if outcome.accepted == 0 && outcome.rejected == 0 {
+                return Ok(total);
+            }
+        }
+    }
 
-#[derive(Serialize)]
-struct EventRow {
-    received_at_ms: u64,
-    exchange_ts_ms: Option<u64>,
-    source: String,
-    market_kind: String,
-    dex: String,
-    coin: String,
-    payload: String,
+    /// Replay one bounded batch. A caller can use this to interleave replay
+    /// with live work; `replay_journal` drains the stream.
+    pub async fn replay_journal_batch(
+        &self,
+        root: impl AsRef<Path>,
+        stream: StreamId,
+    ) -> Result<ReplayBatchOutcome, ClickHouseError> {
+        let replay = JournalReplay::open(root, stream);
+        let checkpoint = load_checkpoint(&self.client, &self.config, stream).await?;
+        let cursor = JournalCursor {
+            stream,
+            day: checkpoint.as_ref().map_or(0, |value| value.day),
+            offset: checkpoint.as_ref().map_or(0, |value| value.offset),
+        };
+        let frames = replay
+            .next_batch(cursor, self.config.batch_size)
+            .map_err(|error| ClickHouseError::ReplayCheckpoint(error.to_string()))?;
+        let mut outcome = ReplayBatchOutcome::default();
+        let mut checkpoint_updated_at_ms = checkpoint.as_ref().map_or(0, |value| value.updated_at_ms);
+        for frame in frames {
+            let next_cursor = next_cursor(&frame.cursor, frame.payload.len());
+            checkpoint_updated_at_ms =
+                now_ms().max(checkpoint_updated_at_ms.saturating_add(1));
+            let next_checkpoint = ReplayCheckpoint {
+                stream: stream.stream_name().to_owned(),
+                day: next_cursor.day,
+                offset: next_cursor.offset,
+                event_id: next_cursor.event_id(),
+                updated_at_ms: checkpoint_updated_at_ms,
+            };
+            let record = match rmp_serde::from_slice::<JournalRecord<FeedEvent>>(&frame.payload) {
+                Ok(record) => record,
+                Err(error) => {
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    let dead = dead_letter_row(
+                        &frame,
+                        format!("messagepack decode failed: {error}"),
+                    );
+                    insert_dead_letter_with_retry(
+                        &self.client,
+                        &self.config,
+                        &self.stats,
+                        &dead,
+                    )
+                    .await?;
+                    store_checkpoint(&self.client, &self.config, &next_checkpoint).await?;
+                    self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .checkpoints_advanced
+                        .fetch_add(1, Ordering::Relaxed);
+                    outcome.rejected += 1;
+                    outcome.checkpoint_advanced = true;
+                    continue;
+                }
+            };
+            let event_id = frame.event_id.clone();
+            let raw = serde_json::to_string(&EventRow::from_record_with_id(&record, event_id.clone()))
+                .map_err(|error| ClickHouseError::ReplayDecode(error.to_string()))?;
+            let projections = project_event(&record);
+            let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
+            grouped.entry(TABLE).or_default().push(raw);
+            for ProjectionRow { table, row } in projections {
+                grouped.entry(table)
+                    .or_default()
+                    .push(row_with_event_id(row, &event_id));
+            }
+            let mut inserted = true;
+            let mut inserted_rows = 0u64;
+            for (table, rows) in &grouped {
+                match insert_with_retry(
+                    &self.client,
+                    &self.config,
+                    table,
+                    rows,
+                    &self.stats,
+                )
+                .await
+                {
+                    Ok(()) => inserted_rows += rows.len() as u64,
+                    Err(error) => {
+                        tracing::error!(
+                            error = %error,
+                            stream = stream.stream_name(),
+                            event_id = %event_id,
+                            "ClickHouse journal replay insert failed"
+                        );
+                        self.stats.failed.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                        inserted = false;
+                        let dead = dead_letter_row(&frame, error.to_string());
+                        insert_dead_letter_with_retry(
+                            &self.client,
+                            &self.config,
+                            &self.stats,
+                            &dead,
+                        )
+                        .await?;
+                        self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            if inserted {
+                self.stats.written.fetch_add(inserted_rows, Ordering::Relaxed);
+                outcome.accepted += 1;
+            } else {
+                outcome.rejected += 1;
+            }
+            // Both successful insertion and durable dead-lettering are safe
+            // acknowledgement points. Never move this before either operation.
+            store_checkpoint(&self.client, &self.config, &next_checkpoint).await?;
+            self.stats
+                .checkpoints_advanced
+                .fetch_add(1, Ordering::Relaxed);
+            outcome.checkpoint_advanced = true;
+        }
+        Ok(outcome)
+    }
 }
-
 #[derive(Serialize)]
 struct InstrumentRow {
     instrument_key: String,
@@ -330,6 +504,7 @@ struct InstrumentRow {
     delisted: bool,
     observed_at_ms: u64,
 }
+
 impl InstrumentRow {
     fn from_metadata(
         symbol: &MetadataSymbol,
@@ -359,12 +534,8 @@ impl InstrumentRow {
                 instrument: symbol.key.to_string(),
                 reason: "size decimals are missing",
             })?;
-
         Ok(Self {
             instrument_key: symbol.key.to_string(),
-            // Metadata symbols do not carry an allocated registry ID. The
-            // exchange asset identity is deterministic and unique across all
-            // market classes, so use it as the stable database symbol ID.
             symbol_id: u64::from(asset_id.0),
             asset_id: asset_id.0,
             market_kind: symbol.key.kind.to_string(),
@@ -382,8 +553,93 @@ impl InstrumentRow {
 }
 
 
+#[derive(Serialize)]
+struct EventRow {
+    event_id: String,
+    received_at_ms: u64,
+    exchange_ts_ms: Option<u64>,
+    source: String,
+    market_kind: String,
+    dex: String,
+    coin: String,
+    payload: String,
+}
+
+fn event_id_for_record(record: &JournalRecord<FeedEvent>) -> String {
+    let payload = serde_json::to_string(&record.payload).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    record.source.hash(&mut hasher);
+    record.received_at_ms.hash(&mut hasher);
+    record.exchange_ts_ms.hash(&mut hasher);
+    payload.hash(&mut hasher);
+    format!(
+        "live:{}:{:016x}",
+        record.source.stream_name(),
+        hasher.finish()
+    )
+}
+
+fn row_with_event_id(row: String, event_id: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&row) else {
+        return row;
+    };
+    if let Value::Object(ref mut object) = value {
+        object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
+        serde_json::to_string(&value).unwrap_or(row)
+    } else {
+        row
+    }
+}
+
+fn next_cursor(cursor: &JournalCursor, payload_len: usize) -> JournalCursor {
+    JournalCursor {
+        stream: cursor.stream,
+        day: cursor.day,
+        offset: cursor
+            .offset
+            .saturating_add(4)
+            .saturating_add(payload_len as u64),
+    }
+}
+
+#[derive(Serialize)]
+struct DeadLetterRow {
+    event_id: String,
+    stream: String,
+    day: u32,
+    offset: u64,
+    error: String,
+    payload: String,
+    failed_at_ms: u64,
+}
+
+fn dead_letter_row(
+    frame: &hip3_journal::JournalReplayFrame,
+    error: String,
+) -> DeadLetterRow {
+    DeadLetterRow {
+        event_id: frame.event_id.clone(),
+        stream: frame.cursor.stream.stream_name().to_owned(),
+        day: frame.cursor.day,
+        offset: frame.cursor.offset,
+        error,
+        payload: frame
+            .payload
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        failed_at_ms: now_ms(),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
 impl EventRow {
-    fn from_record(record: &JournalRecord<FeedEvent>) -> Self {
+    fn from_record_with_id(record: &JournalRecord<FeedEvent>, event_id: String) -> Self {
         let market = record.market.clone();
         let (market_kind, dex, coin) = market
             .map(|key| {
@@ -395,6 +651,7 @@ impl EventRow {
             })
             .unwrap_or_else(|| (String::new(), String::new(), String::new()));
         Self {
+            event_id,
             received_at_ms: record.received_at_ms,
             exchange_ts_ms: record.exchange_ts_ms,
             source: format!("{:?}", record.source).to_ascii_lowercase(),
@@ -404,6 +661,7 @@ impl EventRow {
             payload: serde_json::to_string(&record.payload).unwrap_or_else(|_| "null".to_owned()),
         }
     }
+
 }
 
 async fn execute(
@@ -457,6 +715,102 @@ async fn insert_rows(
             body: response.text().await.unwrap_or_default(),
         })
     }
+}
+
+fn retryable(error: &ClickHouseError) -> bool {
+    match error {
+        ClickHouseError::Http(_) => true,
+        ClickHouseError::Server { status, .. } => {
+            status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
+        _ => false,
+    }
+}
+
+async fn insert_with_retry(
+    client: &Client,
+    config: &ClickHouseConfig,
+    table: &str,
+    rows: &[String],
+    stats: &SharedStats,
+) -> Result<(), ClickHouseError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match insert_rows(client, config, table, rows).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < REPLAY_MAX_ATTEMPTS && retryable(&error) => {
+                stats.retried.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                tokio::time::sleep(REPLAY_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn insert_dead_letter_with_retry(
+    client: &Client,
+    config: &ClickHouseConfig,
+    stats: &SharedStats,
+    row: &DeadLetterRow,
+) -> Result<(), ClickHouseError> {
+    let value = serde_json::to_string(row)
+        .map_err(|error| ClickHouseError::ReplayDecode(error.to_string()))?;
+    insert_with_retry(
+        client,
+        config,
+        "journal_dead_letters",
+        &[value],
+        stats,
+    )
+    .await
+}
+
+async fn load_checkpoint(
+    client: &Client,
+    config: &ClickHouseConfig,
+    stream: StreamId,
+) -> Result<Option<ReplayCheckpoint>, ClickHouseError> {
+    let query = format!(
+        "SELECT stream, day, offset, event_id, updated_at_ms FROM `{}`.`journal_checkpoints` FINAL \
+         WHERE stream = '{}' ORDER BY updated_at_ms DESC LIMIT 1 FORMAT JSONEachRow",
+        config.database,
+        stream.stream_name()
+    );
+    let response = client
+        .post(config.base_url())
+        .query(&[("query", query)])
+        .basic_auth(&config.user, Some(&config.password))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(ClickHouseError::Server { status, body });
+    }
+    let Some(line) = body.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Ok(None);
+    };
+    let checkpoint = serde_json::from_str::<ReplayCheckpoint>(line)
+        .map_err(|error| ClickHouseError::ReplayCheckpoint(error.to_string()))?;
+    if checkpoint.stream != stream.stream_name() {
+        return Err(ClickHouseError::ReplayCheckpoint(format!(
+            "checkpoint stream {} does not match {}",
+            checkpoint.stream,
+            stream.stream_name()
+        )));
+    }
+    Ok(Some(checkpoint))
+}
+
+async fn store_checkpoint(
+    client: &Client,
+    config: &ClickHouseConfig,
+    checkpoint: &ReplayCheckpoint,
+) -> Result<(), ClickHouseError> {
+    let row = serde_json::to_string(checkpoint)
+        .map_err(|error| ClickHouseError::ReplayCheckpoint(error.to_string()))?;
+    insert_rows(client, config, "journal_checkpoints", &[row]).await
 }
 
 async fn run_writer(
@@ -533,7 +887,11 @@ async fn flush(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClickHouseConfig, ClickHouseError, ClickHouseWriter, EventRow};
+    use super::{
+        event_id_for_record, next_cursor, row_with_event_id, ClickHouseConfig, ClickHouseError,
+        ClickHouseWriter, EventRow,
+    };
+    use hip3_journal::{JournalCursor, StreamId};
     use hip3_types::{
         FeedEvent, JournalRecord, JournalSource, MarketKey, MidsUpdate, Price, Quantity, Trade,
         TradeBatch, TradeSide,
@@ -541,7 +899,7 @@ mod tests {
     use reqwest::Client;
 
     #[test]
-    fn event_row_preserves_queryable_market_columns_and_payload() {
+    fn event_row_preserves_queryable_market_columns_payload_and_identity() {
         let record = JournalRecord {
             received_at_ms: 10,
             exchange_ts_ms: Some(9),
@@ -554,11 +912,33 @@ mod tests {
                 received_at_ms: 10,
             }),
         };
-        let row = EventRow::from_record(&record);
+        let row = EventRow::from_record_with_id(&record, event_id_for_record(&record));
+        assert!(!row.event_id.is_empty());
+        assert_eq!(row.event_id, event_id_for_record(&record));
         assert_eq!(row.source, "mids");
         assert_eq!(row.market_kind, "perp");
         assert_eq!(row.coin, "HYPE");
         assert!(row.payload.contains("107.35"));
+    }
+
+    #[test]
+    fn replay_cursor_identity_is_nonempty_and_advances_by_frame_size() {
+        let cursor = JournalCursor {
+            stream: StreamId::Mids,
+            day: 20260719,
+            offset: 12,
+        };
+        assert_eq!(cursor.event_id(), "feed-mids:20260719:000000000000000c");
+        let next = next_cursor(&cursor, 7);
+        assert_eq!(next.offset, 23);
+        assert!(!next.event_id().is_empty());
+    }
+
+    #[test]
+    fn projection_json_gets_the_same_event_identity() {
+        let row = row_with_event_id(r#"{"received_at_ms":10}"#.to_owned(), "feed-mids:1");
+        let value: serde_json::Value = serde_json::from_str(&row).expect("valid JSON");
+        assert_eq!(value["event_id"], "feed-mids:1");
     }
 
     #[test]

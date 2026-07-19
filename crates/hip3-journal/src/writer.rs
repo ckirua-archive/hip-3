@@ -74,6 +74,7 @@ impl From<std::io::Error> for JournalError {
 
 enum Command {
     Flush(oneshot::Sender<Result<(), std::io::Error>>),
+    Sync(oneshot::Sender<Result<(), std::io::Error>>),
 }
 
 /// Asynchronous append-only persistence for public, normalized feed records.
@@ -143,6 +144,15 @@ impl JournalWriter {
     pub async fn flush(&self) -> Result<(), JournalError> {
         let (sender, receiver) = oneshot::channel();
         self.commands.send(Command::Flush(sender)).map_err(|_| JournalError::Closed)?;
+        receiver.await.map_err(|_| JournalError::Closed)?.map_err(JournalError::Io)
+    }
+
+    /// Flushes userspace buffers and synchronizes every active append file.
+    /// Replay consumers must call this before treating newly appended frames
+    /// as eligible for durable replay.
+    pub async fn sync(&self) -> Result<(), JournalError> {
+        let (sender, receiver) = oneshot::channel();
+        self.commands.send(Command::Sync(sender)).map_err(|_| JournalError::Closed)?;
         receiver.await.map_err(|_| JournalError::Closed)?.map_err(JournalError::Io)
     }
 
@@ -223,6 +233,14 @@ async fn run_writer(
                     let _ = reply.send(result);
                     buffered_bytes = 0;
                 }
+                Command::Sync(reply) => {
+                    let result = sync_files(&mut files).await;
+                    if let Err(error) = &result {
+                        record_error(&counters, &first_error, std::io::Error::new(error.kind(), error.to_string()));
+                    }
+                    let _ = reply.send(result);
+                    buffered_bytes = 0;
+                }
             },
             _ = interval.tick() => {
                 if let Err(error) = flush_files(&mut files).await { record_error(&counters, &first_error, error); }
@@ -247,18 +265,34 @@ async fn append_frame(
             entry.insert(BufWriter::new(file))
         }
     };
-    let length = u32::try_from(frame.payload.len()).map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "journal frame exceeds u32 length"))?;
+    let length = u32::try_from(frame.payload.len())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "journal frame exceeds u32 length"))?;
     writer.write_all(&length.to_be_bytes()).await?;
     writer.write_all(&frame.payload).await?;
     Ok(4 + frame.payload.len())
 }
-
 async fn flush_files(files: &mut HashMap<StreamId, BufWriter<File>>) -> Result<(), std::io::Error> {
     let mut first = None;
     for writer in files.values_mut() {
         if let Err(error) = writer.flush().await { if first.is_none() { first = Some(error); } }
     }
     match first { Some(error) => Err(error), None => Ok(()) }
+}
+
+async fn sync_files(files: &mut HashMap<StreamId, BufWriter<File>>) -> Result<(), std::io::Error> {
+    flush_files(files).await?;
+    let mut first = None;
+    for writer in files.values_mut() {
+        if let Err(error) = writer.get_ref().sync_data().await {
+            if first.is_none() {
+                first = Some(error);
+            }
+        }
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn record_error(counters: &Counters, first_error: &Mutex<Option<String>>, error: std::io::Error) {

@@ -91,11 +91,11 @@ fn normalize_runtime_core_and_queue_update_complete_fixture() {
         &mut runtime,
         r#"{
             "channel":"activeAssetCtx",
-            "data":{"coin":"@107","time":1700000030,"ctx":{"markPx":"107.35","oraclePx":"107.30","funding":"0.0001"}}
+            "data":{"coin":"HYPE","time":1700000030,"ctx":{"markPx":"107.35","oraclePx":"107.30","funding":"0.0001"}}
         }"#,
         1700000031,
     );
-    assert!(active_ignored.is_empty(), "@107 activeAssetCtx should produce and apply a normalized event");
+    assert!(active_ignored.is_empty(), "HYPE activeAssetCtx should produce and apply a normalized event");
     let active_hype = ingest_json(
         &mut runtime,
         r#"{
@@ -144,8 +144,8 @@ fn normalize_runtime_core_and_queue_update_complete_fixture() {
     assert_eq!(runtime.core().asset_context(&hype).and_then(|ctx| ctx.mark_price), Some(hip3_types::Price::new(10735, 2)));
     assert_eq!(
         runtime.core().asset_context(&spot).and_then(|ctx| ctx.mark_price),
-        Some(hip3_types::Price::new(10735, 2)),
-        "@107 spot AssetContext mark price",
+        None,
+        "spot AssetContext remains absent because activeAssetCtx is perpetual-only",
     );
     assert_eq!(runtime.core().asset_context(&xyz_btc).and_then(|ctx| ctx.mark_price), Some(hip3_types::Price::new(12330, 2)));
 

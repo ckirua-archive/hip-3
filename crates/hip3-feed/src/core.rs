@@ -96,6 +96,9 @@ pub struct FeedCore {
     subscriptions: SubscriptionState,
     mids: BTreeMap<MarketKey, Price>,
     asset_contexts: BTreeMap<MarketKey, AssetContextData>,
+    /// Exchange timestamps for context updates are tracked separately from
+    /// market activity: a newer book/mid must not make an older context win.
+    context_exchange_timestamps: BTreeMap<MarketKey, Option<u64>>,
     books: BTreeMap<MarketKey, BookState>,
     trades: BTreeMap<MarketKey, VecDeque<Trade>>,
     timestamps: BTreeMap<MarketKey, MarketTimestamps>,
@@ -137,6 +140,7 @@ impl FeedCore {
             subscriptions,
             mids: BTreeMap::new(),
             asset_contexts,
+            context_exchange_timestamps: BTreeMap::new(),
             books: BTreeMap::new(),
             trades: BTreeMap::new(),
             timestamps: BTreeMap::new(),
@@ -280,9 +284,23 @@ impl FeedCore {
                 if !self.is_known(&update.market) {
                     return Ok(self.unknown_market(update.market));
                 }
-                self.asset_contexts
-                    .insert(update.market.clone(), update.context);
-                self.touch(&update.market, update.received_at_ms, update.exchange_ts_ms);
+                let market = update.market.clone();
+                let previous_ts = self.context_exchange_timestamps.get(&market).copied().flatten();
+                let stale = match (update.exchange_ts_ms, previous_ts) {
+                    (Some(incoming), Some(previous)) => incoming < previous,
+                    _ => false,
+                };
+                if !stale {
+                    let mut context = self.asset_contexts.get(&market).cloned().unwrap_or_default();
+                    context.mark_price = update.context.mark_price.or(context.mark_price);
+                    context.oracle_price = update.context.oracle_price.or(context.oracle_price);
+                    context.funding = update.context.funding.or(context.funding);
+                    self.asset_contexts.insert(market.clone(), context);
+                    if update.exchange_ts_ms.is_some() || previous_ts.is_none() {
+                        self.context_exchange_timestamps.insert(market.clone(), update.exchange_ts_ms.or(previous_ts));
+                    }
+                    self.touch(&market, update.received_at_ms, update.exchange_ts_ms);
+                }
                 Ok(ApplyResult::Applied)
             }
             FeedEvent::L2BookSnapshot(snapshot) => {
@@ -439,6 +457,7 @@ impl FeedCore {
         let known = |market: &MarketKey| self.registry.lookup(market).is_some();
         self.mids.retain(|market, _| known(market));
         self.asset_contexts.retain(|market, _| known(market));
+        self.context_exchange_timestamps.retain(|market, _| known(market));
         self.books.retain(|market, _| known(market));
         self.trades.retain(|market, _| known(market));
         self.timestamps.retain(|market, _| known(market));

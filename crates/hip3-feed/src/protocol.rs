@@ -114,7 +114,11 @@ pub struct BookResponse {
 }
 
 /// Operational counters exposed by `GetStats`.
+///
+/// The original fields retain their historical meanings. Persistence counters
+/// are additive and count sink outcomes, not feed events or fanout drops.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FeedStats {
     pub symbols: u64,
     pub active_symbols: u64,
@@ -123,6 +127,9 @@ pub struct FeedStats {
     pub dropped_events: u64,
     pub decode_errors: u64,
     pub last_event_at_ms: Option<u64>,
+    pub persistence_accepted: u64,
+    pub persistence_dropped: u64,
+    pub persistence_failed: u64,
 }
 
 /// A protocol-level error returned for one correlated request.

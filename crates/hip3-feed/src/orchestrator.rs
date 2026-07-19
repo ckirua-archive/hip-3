@@ -18,6 +18,24 @@ use thiserror::Error;
 
 use hip3_feed_ws::LiveWebSocketConfig;
 
+/// Split the complete desired universe into the two independently owned
+/// websocket slots. The predicates are complementary, so a key can never be
+/// emitted to both transports.
+pub fn partition_subscriptions(
+    desired: &BTreeSet<SubscriptionKey>,
+) -> (BTreeSet<SubscriptionKey>, BTreeSet<SubscriptionKey>) {
+    let mut global = BTreeSet::new();
+    let mut market = BTreeSet::new();
+    for key in desired {
+        if key.market.is_none() {
+            global.insert(key.clone());
+        } else {
+            market.insert(key.clone());
+        }
+    }
+    (global, market)
+}
+
 /// A cancellation handle for caller-owned orchestration loops.
 ///
 /// Cloning this value is safe: cancellation is an atomic state transition and

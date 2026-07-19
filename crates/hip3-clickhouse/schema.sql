@@ -21,6 +21,7 @@ ORDER BY instrument_key;
 
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`feed_events`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     exchange_ts_ms Nullable(UInt64),
     source LowCardinality(String),
@@ -31,11 +32,11 @@ CREATE TABLE IF NOT EXISTS `hyperliquid`.`feed_events`
 )
 ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(received_at_ms / 1000))
-ORDER BY (source, received_at_ms, coin)
+ORDER BY (source, received_at_ms, coin, event_id)
 TTL toDateTime(received_at_ms / 1000) + INTERVAL 180 DAY;
-
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`mids`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     exchange_ts_ms Nullable(UInt64),
     instrument_key String,
@@ -45,9 +46,9 @@ ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(received_at_ms / 1000))
 ORDER BY (instrument_key, received_at_ms)
 TTL toDateTime(received_at_ms / 1000) + INTERVAL 365 DAY;
-
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`asset_contexts`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     exchange_ts_ms Nullable(UInt64),
     instrument_key String,
@@ -62,6 +63,7 @@ TTL toDateTime(received_at_ms / 1000) + INTERVAL 365 DAY;
 
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`trades`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     exchange_ts_ms Nullable(UInt64),
     instrument_key String,
@@ -75,8 +77,10 @@ PARTITION BY toDate(toDateTime(received_at_ms / 1000))
 ORDER BY (instrument_key, received_at_ms, trade_id)
 TTL toDateTime(received_at_ms / 1000) + INTERVAL 365 DAY;
 
+
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`book_snapshots`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     exchange_ts_ms Nullable(UInt64),
     instrument_key String,
@@ -88,9 +92,9 @@ ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(received_at_ms / 1000))
 ORDER BY (instrument_key, received_at_ms, sequence)
 TTL toDateTime(received_at_ms / 1000) + INTERVAL 90 DAY;
-
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`subscription_events`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     instrument_key String,
     channel LowCardinality(String),
@@ -104,6 +108,7 @@ TTL toDateTime(received_at_ms / 1000) + INTERVAL 180 DAY;
 
 CREATE TABLE IF NOT EXISTS `hyperliquid`.`feed_status`
 (
+    event_id String DEFAULT '',
     received_at_ms UInt64,
     status LowCardinality(String),
     detail String
@@ -112,3 +117,28 @@ ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(received_at_ms / 1000))
 ORDER BY received_at_ms
 TTL toDateTime(received_at_ms / 1000) + INTERVAL 180 DAY;
+
+
+CREATE TABLE IF NOT EXISTS `hyperliquid`.`journal_checkpoints`
+(
+    stream LowCardinality(String),
+    day UInt32,
+    offset UInt64,
+    event_id String,
+    updated_at_ms UInt64
+)
+ENGINE = ReplacingMergeTree(updated_at_ms)
+ORDER BY stream;
+
+CREATE TABLE IF NOT EXISTS `hyperliquid`.`journal_dead_letters`
+(
+    event_id String,
+    stream LowCardinality(String),
+    day UInt32,
+    offset UInt64,
+    error String,
+    payload String,
+    failed_at_ms UInt64
+)
+ENGINE = MergeTree
+ORDER BY (stream, day, offset, event_id);

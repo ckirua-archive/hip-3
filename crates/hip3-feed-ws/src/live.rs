@@ -80,6 +80,7 @@ pub enum LiveWebSocketEvent {
 pub struct LiveWebSocket {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     closed: bool,
+    last_text: Option<String>,
 }
 
 impl fmt::Debug for LiveWebSocket {
@@ -94,7 +95,7 @@ impl LiveWebSocket {
         let (socket, _) = connect_async(config.url.as_str())
             .await
             .map_err(|error| LiveWebSocketError::Connect(error.to_string()))?;
-        Ok(Self { socket, closed: false })
+        Ok(Self { socket, closed: false, last_text: None })
     }
 
     pub async fn connect_mainnet() -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::mainnet()).await }
@@ -102,6 +103,10 @@ impl LiveWebSocket {
     pub async fn connect_url(url: impl Into<String>) -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::url(url)).await }
 
     pub fn is_closed(&self) -> bool { self.closed }
+
+    /// Take the raw text associated with the most recently received text event.
+    /// This is primarily used for subscription acknowledgements.
+    pub fn take_last_text(&mut self) -> Option<String> { self.last_text.take() }
 
     /// Send one already-encoded subscription or unsubscription request.
     pub async fn send_text(&mut self, text: impl Into<String>) -> Result<(), LiveWebSocketError> {
@@ -138,15 +143,17 @@ impl LiveWebSocket {
     /// stream ended without a protocol close frame.
     pub async fn next_event(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> {
         if self.closed { return Ok(None); }
+        self.last_text = None;
         let Some(message) = self.socket.next().await else {
             self.closed = true;
             return Ok(None);
         };
         match message.map_err(|error| LiveWebSocketError::Receive(error.to_string()))? {
-            Message::Text(text) => Ok(Some(LiveWebSocketEvent::Frame(Box::new(decode_frame(text.as_ref())?)))),
+            Message::Text(text) => {
+                self.last_text = Some(text.to_string());
+                Ok(Some(LiveWebSocketEvent::Frame(Box::new(decode_frame(text.as_ref())?))))
+            }
             Message::Ping(payload) => {
-                // tungstenite queues automatic pongs, but explicitly sending one
-                // also works for custom/proxy streams and makes the contract clear.
                 self.socket
                     .send(Message::Pong(payload.clone()))
                     .await
@@ -160,14 +167,12 @@ impl LiveWebSocket {
                     code: Some(u16::from(frame.code)),
                     reason: Some(frame.reason.to_string()),
                 }).unwrap_or(CloseInfo { code: None, reason: None });
-
                 Ok(Some(LiveWebSocketEvent::Close(info)))
             }
             Message::Binary(_) => Err(LiveWebSocketError::Receive("unexpected binary websocket frame".to_owned())),
             Message::Frame(_) => Err(LiveWebSocketError::Receive("unexpected raw websocket frame".to_owned())),
         }
     }
-
 
     pub async fn next_frame(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
     pub async fn recv(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
@@ -292,6 +297,8 @@ impl LiveWebSocketRunner {
 
     pub async fn next(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.websocket.next_event().await }
     pub async fn next_event(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next().await }
+    /// Take raw text captured by the most recent receive operation.
+    pub fn take_last_text(&mut self) -> Option<String> { self.websocket.take_last_text() }
     pub fn websocket(&self) -> &LiveWebSocket { &self.websocket }
     pub fn websocket_mut(&mut self) -> &mut LiveWebSocket { &mut self.websocket }
     pub fn into_websocket(self) -> LiveWebSocket { self.websocket }

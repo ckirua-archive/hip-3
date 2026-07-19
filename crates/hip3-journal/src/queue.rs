@@ -17,6 +17,23 @@ impl JournalFrame {
     }
 }
 
+/// The result of a non-blocking queue insertion.
+///
+/// `Overflowed` means the new frame was accepted and the oldest queued frame
+/// was evicted. `Closed` means the frame was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuePushOutcome {
+    Enqueued,
+    Overflowed,
+    Closed,
+}
+
+impl QueuePushOutcome {
+    pub fn accepted(self) -> bool {
+        matches!(self, Self::Enqueued | Self::Overflowed)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueueStats {
     pub len: usize,
@@ -52,26 +69,34 @@ impl JournalQueue {
     pub fn with_capacity(capacity: usize) -> Arc<Self> { Self::new(capacity) }
 
     pub fn capacity(&self) -> usize { self.capacity }
-
-    /// Enqueues without waiting for the writer. Returns false only after closure.
-    pub fn try_push(&self, frame: JournalFrame) -> bool {
+    /// Enqueues without waiting for the writer and reports whether an older
+    /// frame had to be evicted.
+    pub fn try_push_outcome(&self, frame: JournalFrame) -> QueuePushOutcome {
         if self.closed.load(Ordering::Acquire) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return QueuePushOutcome::Closed;
         }
         let mut inner = self.inner.lock().expect("journal queue mutex poisoned");
         if self.closed.load(Ordering::Acquire) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return QueuePushOutcome::Closed;
         }
-        if inner.frames.len() == self.capacity {
+        let outcome = if inner.frames.len() == self.capacity {
             inner.frames.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+            QueuePushOutcome::Overflowed
+        } else {
+            QueuePushOutcome::Enqueued
+        };
         inner.frames.push_back(frame);
         drop(inner);
         self.notify.notify_one();
-        true
+        outcome
+    }
+
+    /// Compatibility wrapper retaining the historical boolean API.
+    pub fn try_push(&self, frame: JournalFrame) -> bool {
+        self.try_push_outcome(frame).accepted()
     }
 
     pub(crate) fn pop(&self) -> Option<JournalFrame> {

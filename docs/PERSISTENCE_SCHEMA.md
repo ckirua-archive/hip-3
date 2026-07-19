@@ -8,9 +8,49 @@ The database is `hyperliquid`. The schema is bootstrapped by `hip3-clickhouse` f
 - `feed_events` is the immutable raw normalized-event landing table.
 - `mids`, `asset_contexts`, `trades`, and `book_snapshots` are typed analytical projections populated asynchronously from normalized events.
 - `subscription_events` and `feed_status` retain operational state.
+- Every event and typed projection row carries an `event_id`. For journal data, this is the stable identity derived from the stream, UTC day, and frame-header offset (`stream:day:offset`); replaying a frame therefore does not create a new logical event identity.
 - Market event tables are partitioned by event day and have bounded TTLs. `instruments` has no TTL.
 
- 
+## Journal replay and delivery state
+
+The local journal is an append-only MessagePack log with one file per stream and UTC
+day. `JournalCursor` identifies a frame by stream, day, and byte offset at the
+four-byte frame header. `JournalReplay::open(...).next_batch(cursor, limit)` scans
+complete frames in deterministic day/offset order, returns at most `limit` frames,
+and exposes each frame's `event_id`. A torn final header or payload is treated as
+end-of-log and is not returned or acknowledged.
+
+Replay consumers persist their position in `journal_checkpoints`. A checkpoint
+contains the stream, day, frame-header offset, event ID, and update time; it is
+advanced only after the corresponding sink batch has been accepted. A consumer
+may therefore restart from the last checkpoint and receive an already accepted
+frame again, but it will not skip a frame whose checkpoint was not advanced.
+Sinks must use the event ID when handling such redelivery.
+
+Frames that cannot be accepted after the configured bounded retry policy are
+retained in `journal_dead_letters` with the event ID, source cursor, error, raw
+payload, and failure time. Dead-lettering makes the failure visible and
+reprocessable instead of advancing the checkpoint past an unaccepted frame.
+
+`JournalWriter::flush` only flushes userspace buffers. Replay consumers must call
+`JournalWriter::sync` before treating newly appended frames as durable; `sync`
+flushes buffers and synchronizes active append files. `shutdown` closes the
+bounded queue, drains accepted frames, flushes files, and joins the writer.
+Queue overflow remains observable as a dropped enqueue rather than an implicit
+delivery guarantee.
+
+The journal is a source of replayable normalized records, not an automatic
+startup replay loop. A deployment must run the replay consumer against each
+stream and checkpoint it before or alongside live ingestion.
+
+## Raw and typed-row identity
+
+The raw and typed tables use MergeTree engines, so event IDs are queryable
+identifiers rather than a database-level uniqueness constraint. Replaying the
+same frame is consequently at-least-once at the sink boundary: consumers should
+deduplicate by `event_id` if exactly-once analytical results are required.
+Rows still retain their original received and exchange timestamps.
+
 The feed subscription registry remains intentionally narrow for runtime fan-out (HYPE perpetual, HYPE/USDC spot, and configured HIP-3 markets). ClickHouse instrument synchronization uses the complete metadata universe instead: every primary perpetual, every spot universe entry, and every HIP-3 entry, including delisted/non-tradeable rows. This separates database completeness from the feed's active subscription policy.
 The instrument registry is synchronized at startup and after successful metadata refreshes. This lets readers reconstruct the active market universe from ClickHouse without requiring a fresh `/info` request on every process start.
 

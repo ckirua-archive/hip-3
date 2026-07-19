@@ -195,7 +195,7 @@ pub fn decode_frame(text: &str) -> Result<DecodedFrame, DecodeError> {
         "allDexsAssetCtxs" => parse_all_dexs(&channel, data),
         "l2Book" => parse::<L2BookPayload>(&channel, data),
         "trades" => parse_trades(&channel, data),
-        "activeAssetCtx" => parse::<ActiveAssetCtxPayload>(&channel, data),
+        "activeAssetCtx" => parse_active(&channel, data),
         _ => Ok(DecodedPayload::Unknown(data)),
     }?;
     Ok(DecodedFrame { channel, data: payload })
@@ -215,25 +215,54 @@ where
 }
 
 fn parse_all_dexs(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError> {
-    let entries = match data {
-        Value::Array(_) => serde_json::from_value::<Vec<DexAssetCtx>>(data)
-            .map_err(|error| malformed(channel, error.to_string()))?,
+    let (entries, time) = match data {
+        Value::Array(_) => (
+            serde_json::from_value::<Vec<DexAssetCtx>>(data)
+                .map_err(|error| malformed(channel, error.to_string()))?,
+            None,
+        ),
         Value::Object(mut object) => {
+            let time = object
+                .remove("time")
+                .map(|value| serde_json::from_value::<Option<u64>>(value).map_err(|error| malformed(channel, error.to_string())))
+                .transpose()?
+                .flatten();
             let ctxs = object
                 .remove("ctxs")
                 .and_then(|value| value.as_object().cloned())
                 .unwrap_or_else(|| object.clone());
-            ctxs.into_iter()
+            let entries = ctxs
+                .into_iter()
                 .map(|(dex, value)| {
                     let ctxs = serde_json::from_value::<Vec<AssetContext>>(value)
                         .map_err(|error| malformed(channel, error.to_string()))?;
                     Ok(DexAssetCtx { dex: (!dex.is_empty()).then_some(dex), ctxs })
                 })
-                .collect::<Result<Vec<_>, DecodeError>>()?
+                .collect::<Result<Vec<_>, DecodeError>>()?;
+            (entries, time)
         }
         _ => return Err(malformed(channel, "expected array or object payload")),
     };
-    Ok(DecodedPayload::AllDexsAssetCtxs(AllDexsAssetCtxsPayload { entries, time: None }))
+    Ok(DecodedPayload::AllDexsAssetCtxs(AllDexsAssetCtxsPayload { entries, time }))
+}
+
+fn parse_active(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError> {
+    let payload = serde_json::from_value::<ActiveAssetCtxPayload>(data)
+        .map_err(|error| malformed(channel, error.to_string()))?;
+    validate_active_identity(channel, &payload.coin)?;
+    Ok(DecodedPayload::ActiveAssetCtx(Box::new(payload)))
+}
+
+fn validate_active_identity(channel: &str, coin: &str) -> Result<(), DecodeError> {
+    if coin.trim() != coin || coin.is_empty() || coin.chars().any(char::is_whitespace) {
+        return Err(malformed(channel, "activeAssetCtx coin identity is malformed"));
+    }
+    match coin.split_once(':') {
+        Some((dex, name)) if !dex.is_empty() && !name.is_empty() && !name.contains(':') => Ok(()),
+        Some(_) => Err(malformed(channel, "activeAssetCtx coin identity is ambiguous")),
+        None if !coin.starts_with('@') => Ok(()),
+        None => Err(malformed(channel, "activeAssetCtx requires a perpetual market identity")),
+    }
 }
 
 fn parse_trades(channel: &str, data: Value) -> Result<DecodedPayload, DecodeError> {

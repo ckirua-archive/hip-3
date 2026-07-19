@@ -134,6 +134,7 @@ fn channel_name(key: &SubscriptionKey) -> &'static str {
     match &key.channel {
         FeedChannel::AllMids { .. } => "allMids",
         FeedChannel::AllDexsAssetCtxs => "allDexsAssetCtxs",
+        FeedChannel::ActiveAssetCtx => "activeAssetCtx",
         FeedChannel::L2Book => "l2Book",
         FeedChannel::Trades => "trades",
     }
