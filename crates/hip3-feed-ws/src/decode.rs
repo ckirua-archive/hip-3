@@ -95,29 +95,29 @@ pub struct DexAssetCtx {
 /// `extra` for forward compatibility.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct AssetContext {
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "dayNtlVlm", alias = "day_ntl_vlm", default, deserialize_with = "deserialize_optional_string")]
     pub day_ntl_vlm: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "funding", default, deserialize_with = "deserialize_optional_string")]
     pub funding: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string_vec")]
+    #[serde(rename = "impactPxs", alias = "impact_pxs", default, deserialize_with = "deserialize_optional_string_vec")]
     pub impact_pxs: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "markPx", alias = "mark_px", default, deserialize_with = "deserialize_optional_string")]
     pub mark_px: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "midPx", alias = "mid_px", default, deserialize_with = "deserialize_optional_string")]
     pub mid_px: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "oraclePx", alias = "oracle_px", default, deserialize_with = "deserialize_optional_string")]
     pub oracle_px: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "openInterest", alias = "open_interest", default, deserialize_with = "deserialize_optional_string")]
     pub open_interest: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "prevDayPx", alias = "prev_day_px", default, deserialize_with = "deserialize_optional_string")]
     pub prev_day_px: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "premium", default, deserialize_with = "deserialize_optional_string")]
     pub premium: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "dayBaseVlm", alias = "day_base_vlm", default, deserialize_with = "deserialize_optional_string")]
     pub day_base_vlm: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    #[serde(rename = "basis", default, deserialize_with = "deserialize_optional_string")]
     pub basis: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    #[serde(rename = "lastUpdate", alias = "last_update", default, deserialize_with = "deserialize_optional_u64")]
     pub last_update: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
