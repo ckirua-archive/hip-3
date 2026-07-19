@@ -88,6 +88,7 @@ pub struct AllDexsAssetCtxsPayload {
 pub struct DexAssetCtx {
     #[serde(default)]
     pub dex: Option<String>,
+    #[serde(alias = "assetCtxs")]
     pub ctxs: Vec<AssetContext>,
 }
 
@@ -331,6 +332,19 @@ mod tests {
         assert_eq!(payload.entries[0].dex, None);
         assert_eq!(payload.entries[1].dex.as_deref(), Some("xyz"));
         assert_eq!(payload.entries[1].ctxs.len(), 1);
+    }
+
+    #[test]
+    fn decodes_official_all_dex_asset_ctxs_array_shape() {
+        let frame = decode_frame(
+            r#"{"channel":"allDexsAssetCtxs","data":[{"dex":"","assetCtxs":[{"markPx":"1.0"}]}]}"#,
+        )
+        .expect("official allDexsAssetCtxs shape should decode");
+        let DecodedPayload::AllDexsAssetCtxs(payload) = frame.data else {
+            panic!("expected allDexsAssetCtxs payload");
+        };
+        assert_eq!(payload.entries.len(), 1);
+        assert_eq!(payload.entries[0].ctxs.len(), 1);
     }
 
     #[test]
