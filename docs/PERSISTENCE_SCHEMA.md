@@ -2,7 +2,9 @@
 
 ## ClickHouse system of record
 
-The database is `hyperliquid`. The schema is bootstrapped by `hip3-clickhouse` from [`crates/hip3-clickhouse/schema.sql`](../crates/hip3-clickhouse/schema.sql).
+The default database is `hyperliquid`; `CLICKHOUSE_DATABASE` may select an
+isolated database namespace. The schema is bootstrapped by `hip3-clickhouse`
+from [`crates/hip3-clickhouse/schema.sql`](../crates/hip3-clickhouse/schema.sql).
 
 - `instruments` is the durable metadata registry. It uses `ReplacingMergeTree(observed_at_ms)` and is keyed by `instrument_key`; consumers should use `FINAL` when they require the latest row after a refresh.
 - `feed_events` is the immutable raw normalized-event landing table.
@@ -10,6 +12,30 @@ The database is `hyperliquid`. The schema is bootstrapped by `hip3-clickhouse` f
 - `subscription_events` and `feed_status` retain operational state.
 - Every event and typed projection row carries an `event_id`. For journal data, this is the stable identity derived from the stream, UTC day, and frame-header offset (`stream:day:offset`); replaying a frame therefore does not create a new logical event identity.
 - Market event tables are partitioned by event day and have bounded TTLs. `instruments` has no TTL.
+
+### Normalized event projection contract
+
+`feed_events` receives exactly one raw row per normalized event. The typed
+projection contract is:
+
+| `FeedEvent` variant | Typed destination | Cardinality |
+|---|---|---:|
+| `SymbolsSnapshot` | none (raw-only) | 0 |
+| `SymbolsDiff` | none (raw-only) | 0 |
+| `Mids` | `mids` | 1 |
+| `AssetCtx` | `asset_contexts` | 1 |
+| `L2BookSnapshot` | `book_snapshots` | 1 |
+| `L2BookDiff` | `book_snapshots` | 1 |
+| `Trades` | `trades` | one row per trade in the batch |
+| `SubscriptionStatus` | `subscription_events` | 1 |
+| `WsStatus` | `feed_status` | 1 |
+| `Heartbeat` | `feed_status` | 1 |
+
+Every raw and typed row for an input event carries the same `event_id`.
+`SymbolsSnapshot` and `SymbolsDiff` are intentionally valid raw-only events;
+they must not be reported as missing typed projections. The executable
+mock-based evidence matrix and isolated command are documented in
+[`FEED_RUNTIME.md`](FEED_RUNTIME.md).
 
 ## Journal replay and delivery state
 
@@ -27,10 +53,18 @@ may therefore restart from the last checkpoint and receive an already accepted
 frame again, but it will not skip a frame whose checkpoint was not advanced.
 Sinks must use the event ID when handling such redelivery.
 
-Frames that cannot be accepted after the configured bounded retry policy are
-retained in `journal_dead_letters` with the event ID, source cursor, error, raw
-payload, and failure time. Dead-lettering makes the failure visible and
-reprocessable instead of advancing the checkpoint past an unaccepted frame.
+Frames that cannot be decoded or accepted after the configured bounded retry
+policy are retained in `journal_dead_letters` with the event ID, source cursor,
+error, raw payload, and failure time. Durable dead-letter insertion is an
+acknowledgement point: after the dead-letter row is accepted, the replay
+checkpoint advances past that frame. This prevents an irrecoverable malformed
+or permanently failing frame from blocking the stream forever while preserving
+the failure for reprocessing and audit. The checkpoint is never advanced before
+either the sink batch or its dead-letter row is durable.
+
+Live events do not have a journal cursor. If a live ClickHouse insert fails,
+the writer accounts for the event with a live dead-letter row and failure/
+dead-letter statistics; it does not create or advance a journal checkpoint.
 
 `JournalWriter::flush` only flushes userspace buffers. Replay consumers must call
 `JournalWriter::sync` before treating newly appended frames as durable; `sync`

@@ -23,16 +23,22 @@ The repository currently provides the public market-data and persistence slice o
 
 ## Verification completed
 
-The current implementation has passed:
+The repository's verification record includes:
 
-- `cargo test --workspace` — 70 passed, 1 ignored.
-- `cargo clippy --workspace --all-targets -- -D warnings`.
+- `cargo test --workspace` — 78 passed, 1 ignored.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- Isolated deterministic ClickHouse acceptance:
+  - `cargo test -p hip3-clickhouse --test writer_integration` — 6 passed.
+  - Covers raw/typed projections, shared `event_id` joins, raw-only symbols, replay checkpoints, dead letters, retries, shutdown drain, queue drops, and unaccounted-event reconciliation.
+- Journal acceptance: `cargo test -p hip3-journal --test journal_behavior` — 6 passed.
 - Live all-channel smoke against Hyperliquid mainnet:
   - 353 subscriptions sent.
-  - 1,988 inbound frames serviced during initial subscription.
+  - 1,874 inbound frames serviced during the isolated acceptance run.
   - No reset at the previously failing HIP-3 `hyna:BASED` request.
-  - Feed journals created for mids, contexts, books, trades, and status.
-- Recent ClickHouse typed rows had non-empty event IDs for mids, asset contexts, book snapshots, and trades.
+- Fresh ClickHouse database `hyperliquid_acceptance_20260719`:
+  - 213 raw events and 207 mids rows.
+  - 0 missing raw-to-mids `event_id` joins.
+  - 0 checkpoints and 0 dead letters, as expected for a live-only run.
 
 The local test suite is not a substitute for a production connectivity or durability proof. See [`FEED_RUNTIME.md`](FEED_RUNTIME.md) for the external acceptance queries and operational rules.
 
@@ -54,16 +60,26 @@ The local test suite is not a substitute for a production connectivity or durabi
 
 ### ClickHouse acceptance
 
-Run a clean, isolated persistence run and verify:
+The deterministic persistence gate is isolated from the feed and from external
+ClickHouse. Run it with a loopback HTTP mock and serialized test execution:
 
-- Raw and typed row counts.
-- Raw-to-typed joins through `event_id`.
-- Checkpoint advancement.
-- Dead-letter behavior for permanent failures.
-- Retry behavior for transient HTTP failures.
-- Shutdown flush behavior.
-- Queue overflow and drop accounting.
-- No normalized event without a row, checkpoint, or dead-letter record.
+```sh
+cargo test -p hip3-clickhouse --test writer_integration -- --test-threads=1 --nocapture
+```
+
+Its exact evidence matrix covers one raw row and the expected typed rows for
+every normalized `FeedEvent` projection, including raw-only
+`SymbolsSnapshot`/`SymbolsDiff`, and verifies shared `event_id` joins.
+It also covers replay checkpoint advancement/resume, malformed replay
+dead-lettering, transient retry, permanent failure/dead-letter behavior,
+shutdown draining, queue overflow/drop statistics, and no-unaccounted-event
+reconciliation. Durable replay dead-lettering advances the replay checkpoint;
+live failures are accounted as dead letters without journal checkpoints.
+
+This mock command is not a real ClickHouse smoke test. Production acceptance
+still requires running the feed against the authorized ClickHouse endpoint and
+executing the raw/typed count, `event_id` join, checkpoint, dead-letter, and
+reconciliation queries in [`FEED_RUNTIME.md`](FEED_RUNTIME.md).
 
 ### Operations
 

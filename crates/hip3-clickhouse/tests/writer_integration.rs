@@ -1,13 +1,16 @@
 use hip3_clickhouse::{event_id_for_record, ClickHouseConfig, ClickHouseWriter};
+use hip3_journal::StreamId;
 use hip3_types::{
     AssetContextData, AssetCtxUpdate, FeedChannel, FeedEvent, Heartbeat, JournalRecord,
-    L2BookSnapshot, MarketKey, MetadataSymbol, MidsUpdate, Price, Quantity, SubscriptionAckStatus,
-    SubscriptionKey, SubscriptionStatus, SymbolRegistry, Trade, TradeBatch, TradeSide, WsConnectionStatus,
-    WsStatus,
+    L2BookDiff, L2BookSnapshot, MarketKey, MetadataSymbol, MidsUpdate, Price, Quantity,
+    RegistryDiff, RegistrySnapshot, SubscriptionAckStatus, SubscriptionKey, SubscriptionStatus,
+    SymbolRegistry, Trade, TradeBatch, TradeSide, WsConnectionStatus, WsStatus,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -23,31 +26,57 @@ struct CapturedRequest {
     status: u16,
 }
 
+#[derive(Default)]
+struct MockControl {
+    fail_first_feed_insert: AtomicBool,
+    failures: Mutex<BTreeMap<String, VecDeque<u16>>>,
+    checkpoint: Mutex<Option<String>>,
+    checkpoint_selects: AtomicU64,
+}
+
+impl MockControl {
+    fn fail_table(&self, table: &str, statuses: impl IntoIterator<Item = u16>) {
+        self.failures
+            .lock()
+            .expect("mock failure mutex")
+            .insert(table.to_owned(), statuses.into_iter().collect());
+    }
+}
+
 struct MockClickHouse {
     address: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    control: Arc<MockControl>,
     task: JoinHandle<()>,
 }
 
 impl MockClickHouse {
     async fn start(fail_first_feed_insert: bool) -> Self {
+        let control = Arc::new(MockControl::default());
+        control
+            .fail_first_feed_insert
+            .store(fail_first_feed_insert, Ordering::Release);
+        Self::start_with_control(control).await
+    }
+
+    async fn start_with_control(control: Arc<MockControl>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("loopback listener");
         let address = listener.local_addr().expect("listener address").to_string();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&requests);
-        let fail_first = Arc::new(AtomicBool::new(fail_first_feed_insert));
+        let request_control = Arc::clone(&control);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let captured = Arc::clone(&captured);
-                let fail_first = Arc::clone(&fail_first);
+                let control = Arc::clone(&request_control);
                 tokio::spawn(async move {
-                    serve_request(stream, captured, fail_first).await;
+                    serve_request(stream, captured, control).await;
                 });
             }
         });
-        Self { address, requests, task }
+        Self { address, requests, control, task }
     }
 
     fn port(&self) -> u16 {
@@ -67,12 +96,16 @@ impl MockClickHouse {
             .into_inner()
             .expect("request capture mutex")
     }
+
+    fn checkpoint_selects(&self) -> u64 {
+        self.control.checkpoint_selects.load(Ordering::Acquire)
+    }
 }
 
 async fn serve_request(
     mut stream: TcpStream,
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
-    fail_first: Arc<AtomicBool>,
+    control: Arc<MockControl>,
 ) {
     let mut bytes = Vec::new();
     let header_end = loop {
@@ -112,10 +145,43 @@ async fn serve_request(
         .split_once("?query=")
         .map_or_else(String::new, |(_, query)| percent_decode(query));
     let body = String::from_utf8_lossy(&bytes[header_end..header_end + content_length]).into_owned();
-    let should_fail = query.contains("INSERT INTO")
-        && query.contains("feed_events")
-        && fail_first.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok();
-    let status = if should_fail { 503 } else { 200 };
+    let table = query_table(&query);
+    let is_select = query.trim_start().starts_with("SELECT");
+    let is_insert = query.trim_start().starts_with("INSERT");
+    let mut status = 200;
+    if is_insert {
+        if let Some(table) = table {
+            if let Some(failures) = control.failures.lock().expect("mock failure mutex").get_mut(table) {
+                if let Some(next) = failures.pop_front() {
+                    status = next;
+                }
+            }
+            if table == "feed_events"
+                && control
+                    .fail_first_feed_insert
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                status = 503;
+            }
+            if status == 200 && table == "journal_checkpoints" {
+                if let Some(line) = body.lines().find(|line| !line.trim().is_empty()) {
+                    *control.checkpoint.lock().expect("mock checkpoint mutex") = Some(line.to_owned());
+                }
+            }
+        }
+    }
+    let response_body = if is_select && query.contains("journal_checkpoints") {
+        control.checkpoint_selects.fetch_add(1, Ordering::AcqRel);
+        control
+            .checkpoint
+            .lock()
+            .expect("mock checkpoint mutex")
+            .clone()
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     captured.lock().expect("request capture mutex").push(CapturedRequest {
         target,
         query,
@@ -124,9 +190,16 @@ async fn serve_request(
     });
     let reason = if status == 200 { "OK" } else { "Service Unavailable" };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        response_body.len(),
+        response_body
     );
     let _ = stream.write_all(response.as_bytes()).await;
+}
+
+fn query_table(query: &str) -> Option<&str> {
+    let (_, remainder) = query.split_once("`.")?;
+    remainder.strip_prefix('`')?.split('`').next()
 }
 
 fn percent_decode(value: &str) -> String {
@@ -164,6 +237,124 @@ fn config(port: u16) -> ClickHouseConfig {
         batch_size: 1,
         flush_interval: Duration::from_millis(5),
     }
+}
+fn config_with(port: u16, queue_capacity: usize, batch_size: usize) -> ClickHouseConfig {
+    ClickHouseConfig {
+        queue_capacity,
+        batch_size,
+        ..config(port)
+    }
+}
+
+fn temporary_root(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "hip3-clickhouse-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).expect("temporary replay root");
+    root
+}
+
+fn write_frames(root: &Path, stream: StreamId, payloads: &[Vec<u8>]) {
+    let day = root.join("2024-01-01");
+    fs::create_dir_all(&day).expect("journal day");
+    let mut bytes = Vec::new();
+    for payload in payloads {
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(payload);
+    }
+    fs::write(day.join(stream.file_name()), bytes).expect("journal stream");
+}
+
+fn projection_records() -> Vec<JournalRecord<FeedEvent>> {
+    let registry = SymbolRegistry::complete_universe([
+        MetadataSymbol::hype_perp(0, 2),
+        MetadataSymbol::hype_spot(107, 2),
+    ])
+    .expect("fixture registry");
+    let mut records = event_records();
+    records.extend([
+        JournalRecord::from_event(FeedEvent::L2BookDiff(L2BookDiff {
+            market: MarketKey::hype_perp(),
+            base_sequence: 1,
+            sequence: 2,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            received_at_ms: 1_700_000_000_071,
+            exchange_ts_ms: Some(1_700_000_000_070),
+        })),
+        JournalRecord::from_event(FeedEvent::SymbolsSnapshot {
+            snapshot: RegistrySnapshot { symbols: registry.snapshot().symbols },
+            received_at_ms: 1_700_000_000_081,
+        }),
+        JournalRecord::from_event(FeedEvent::SymbolsDiff {
+            diff: RegistryDiff::default(),
+            received_at_ms: 1_700_000_000_091,
+        }),
+    ]);
+    records
+}
+fn request_rows(requests: &[CapturedRequest], table: &str) -> Vec<serde_json::Value> {
+    requests
+        .iter()
+        .filter(|request| request.status == 200 && request.query.contains(&format!("`{table}`")) && !request.body.is_empty())
+        .flat_map(|request| request.body.lines())
+        .map(|line| serde_json::from_str(line).expect("JSONEachRow row"))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_normalized_projection_has_raw_rows_and_event_id_joins() {
+    let mock = MockClickHouse::start(false).await;
+    let writer = ClickHouseWriter::connect(config(mock.port())).await.expect("connect");
+    let records = projection_records();
+    let expected_ids = records.iter().map(event_id_for_record).collect::<BTreeSet<_>>();
+    for record in records {
+        assert!(writer.try_enqueue(record));
+    }
+    let stats = writer.shutdown().await.expect("shutdown drains queue");
+    let requests = mock.stop().await;
+    assert_eq!(stats.written, 18, "all accepted rows are durable");
+
+    let raw = request_rows(&requests, "feed_events");
+    let raw_ids = raw
+        .iter()
+        .map(|row| row["event_id"].as_str().expect("raw event_id").to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(raw.len(), 10);
+    assert_eq!(raw_ids, expected_ids);
+    let mut typed_ids = BTreeSet::new();
+    for (table, expected) in [
+        ("mids", 1),
+        ("asset_contexts", 1),
+        ("trades", 1),
+        ("book_snapshots", 2),
+        ("subscription_events", 1),
+        ("feed_status", 2),
+    ] {
+        let rows = request_rows(&requests, table);
+        assert_eq!(rows.len(), expected, "{table} typed row count");
+        for row in rows {
+            let event_id = row["event_id"].as_str().expect("typed event_id");
+            assert!(raw_ids.contains(event_id), "{table} event_id joins feed_events");
+            typed_ids.insert(event_id.to_owned());
+        }
+    }
+    let raw_only_ids = raw
+        .iter()
+        .filter(|row| {
+            row["payload"]
+                .as_str()
+                .is_some_and(|payload| payload.contains("SymbolsSnapshot") || payload.contains("SymbolsDiff"))
+        })
+        .map(|row| row["event_id"].as_str().expect("raw-only event_id").to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(raw_only_ids.len(), 2, "both symbol events are retained raw-only");
+    assert!(raw_only_ids.is_disjoint(&typed_ids), "raw-only events have no typed projections");
 }
 
 fn mids_record() -> JournalRecord<FeedEvent> {
@@ -312,4 +503,117 @@ async fn writer_uses_url_json_each_row_and_shared_event_id_with_retry() {
     assert_eq!(raw_row["received_at_ms"], 1_700_000_000_001_u64);
     assert_eq!(typed_row["instrument_key"], "perp:HYPE");
     assert!(requests.iter().any(|request| request.status == 503));
+}
+
+#[tokio::test]
+async fn replay_advances_checkpoint_only_after_success_or_dead_letter_and_resumes() {
+    let control = Arc::new(MockControl::default());
+    let mock = MockClickHouse::start_with_control(Arc::clone(&control)).await;
+    let root = temporary_root("replay");
+    let valid = mids_record();
+    let valid_payload = rmp_serde::to_vec_named(&valid).expect("messagepack record");
+    write_frames(&root, StreamId::Mids, &[vec![0xff], valid_payload]);
+
+    let writer = ClickHouseWriter::connect(config_with(mock.port(), 4, 1)).await.expect("connect");
+    let outcome = writer
+        .replay_journal(&root, StreamId::Mids)
+        .await
+        .expect("replay completes with durable dead letter");
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.rejected, 1);
+    assert!(outcome.checkpoint_advanced);
+
+    let resumed = writer
+        .replay_journal(&root, StreamId::Mids)
+        .await
+        .expect("checkpointed replay resumes");
+    assert_eq!(resumed.accepted, 0);
+    assert_eq!(resumed.rejected, 0);
+    let stats = writer.shutdown().await.expect("shutdown");
+    let checkpoint_selects = mock.checkpoint_selects();
+    let requests = mock.stop().await;
+    fs::remove_dir_all(&root).expect("remove replay root");
+
+    assert_eq!(stats.written, 2, "only the valid raw and typed rows are written");
+    assert_eq!(stats.failed, 1, "malformed frame is one failed event");
+    assert_eq!(stats.dead_lettered, 1);
+    assert_eq!(stats.checkpoints_advanced, 2);
+    assert!(checkpoint_selects >= 4, "replay and resume issue checkpoint SELECTs");
+    assert_eq!(request_rows(&requests, "feed_events").len(), 1);
+    assert_eq!(request_rows(&requests, "mids").len(), 1);
+    assert_eq!(request_rows(&requests, "journal_dead_letters").len(), 1);
+    let first_dead_letter = requests
+        .iter()
+        .position(|request| request.status == 200 && request.query.contains("`journal_dead_letters`") && !request.body.is_empty())
+        .expect("dead letter request");
+    let first_checkpoint = requests
+        .iter()
+        .position(|request| request.status == 200 && request.query.contains("`journal_checkpoints`") && !request.body.is_empty())
+        .expect("checkpoint request");
+    assert!(first_checkpoint > first_dead_letter, "dead letter is durable before checkpoint acknowledgement");
+    let checkpoints = request_rows(&requests, "journal_checkpoints");
+    assert_eq!(checkpoints.len(), 2);
+    assert_eq!(checkpoints[0]["stream"], "feed-mids");
+    assert_eq!(checkpoints[1]["stream"], "feed-mids");
+    assert_ne!(checkpoints[0]["offset"], checkpoints[1]["offset"]);
+}
+
+#[tokio::test]
+async fn transient_exhaustion_and_permanent_failure_are_dead_lettered_without_unaccounted_events() {
+    let control = Arc::new(MockControl::default());
+    control.fail_table("mids", [503, 503, 503, 400]);
+    let mock = MockClickHouse::start_with_control(Arc::clone(&control)).await;
+    let writer = ClickHouseWriter::connect(config(mock.port())).await.expect("connect");
+    assert!(writer.try_enqueue(mids_record()));
+    assert!(writer.try_enqueue(mids_record()));
+    let stats = writer.shutdown().await.expect("shutdown");
+    let requests = mock.stop().await;
+
+    assert_eq!(stats.enqueued, 4, "each mids event contributes raw and typed rows");
+    assert_eq!(stats.failed, 4, "both events account for raw plus typed rows");
+    assert_eq!(stats.dead_lettered, 2, "each failed event has one durable dead letter");
+    assert_eq!(stats.retried, 2, "only the 503 attempts are retried");
+    assert_eq!(request_rows(&requests, "journal_dead_letters").len(), 2);
+    assert_eq!(request_rows(&requests, "feed_events").len(), 2);
+    assert_eq!(request_rows(&requests, "mids").len(), 0, "no typed row survives failure: {requests:?}");
+}
+
+#[tokio::test]
+async fn bounded_queue_reports_dropped_rows_and_shutdown_drains_accepted_rows() {
+    let control = Arc::new(MockControl::default());
+    control.fail_table("feed_events", std::iter::repeat_n(503, 128));
+    let mock = MockClickHouse::start_with_control(Arc::clone(&control)).await;
+    let writer = ClickHouseWriter::connect(config_with(mock.port(), 1, 1)).await.expect("connect");
+    let mut accepted = 0_u64;
+    let mut dropped = 0_u64;
+    for _ in 0..32 {
+        if writer.try_enqueue(mids_record()) {
+            accepted += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    assert!(dropped > 0, "bounded channel must reject excess events");
+    let stats = writer.shutdown().await.expect("shutdown drains queued events");
+    let requests = mock.stop().await;
+    assert_eq!(stats.enqueued, accepted * 2);
+    assert_eq!(stats.dropped, dropped * 2, "drop accounting is by raw and typed rows");
+    assert_eq!(stats.dead_lettered, accepted);
+    assert_eq!(request_rows(&requests, "journal_dead_letters").len() as u64, accepted);
+}
+
+#[tokio::test]
+async fn shutdown_drains_without_checkpoint_or_unaccounted_rows() {
+    let mock = MockClickHouse::start(false).await;
+    let writer = ClickHouseWriter::connect(config(mock.port())).await.expect("connect");
+    assert!(writer.try_enqueue(mids_record()));
+    let stats = writer.shutdown().await.expect("shutdown drains accepted event");
+    let requests = mock.stop().await;
+    assert_eq!(stats.enqueued, 2);
+    assert_eq!(stats.written, 2);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(request_rows(&requests, "feed_events").len(), 1);
+    assert_eq!(request_rows(&requests, "mids").len(), 1);
+    assert!(request_rows(&requests, "journal_checkpoints").is_empty());
+    assert!(request_rows(&requests, "journal_dead_letters").is_empty());
 }

@@ -61,6 +61,127 @@ async fn writer_round_trips_named_messagepack_records() {
     std::fs::remove_dir_all(root).expect("remove journal test directory");
 }
 
+#[tokio::test]
+async fn shutdown_drains_all_accepted_frames_before_returning() {
+    let root = temp_dir("shutdown-drain");
+    let config = JournalConfig {
+        queue_capacity: 32,
+        flush_interval: Duration::from_secs(60),
+        flush_bytes: usize::MAX,
+        ..JournalConfig::default()
+    };
+    let writer = JournalWriter::open_with_config(&root, config).await.expect("open journal");
+    let expected: Vec<_> = (0_u64..8)
+        .map(|value| {
+            JournalRecord::new(
+                value,
+                None,
+                JournalSource::Status,
+                None,
+                SamplePayload { name: format!("status-{value}"), value },
+            )
+        })
+        .collect();
+
+    for record in &expected {
+        assert!(writer.try_enqueue(record.clone()).expect("enqueue accepted frame"));
+    }
+    let stats = writer.shutdown().await.expect("shutdown drains journal");
+
+    assert_eq!(stats.enqueued, expected.len() as u64);
+    assert_eq!(stats.written, expected.len() as u64);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.write_errors, 0);
+    let path = stream_path(&root, "feed-status.msgpack");
+    let records: Vec<JournalRecord<SamplePayload>> = read_records_from_path(path).expect("read drained records");
+    assert_eq!(records, expected);
+    std::fs::remove_dir_all(root).expect("remove journal test directory");
+}
+
+#[tokio::test]
+async fn closed_enqueue_is_rejected_and_counted_as_dropped() {
+    let root = temp_dir("closed-enqueue");
+    let writer = JournalWriter::open_with_config(
+        &root,
+        JournalConfig {
+            flush_interval: Duration::from_secs(60),
+            flush_bytes: usize::MAX,
+            ..JournalConfig::default()
+        },
+    )
+    .await
+    .expect("open journal");
+    let queue = writer.queue().clone();
+    queue.close();
+
+    let result = writer.try_enqueue(JournalRecord::new(
+        1,
+        None,
+        JournalSource::Status,
+        None,
+        SamplePayload { name: "closed".to_owned(), value: 1 },
+    ));
+    assert!(matches!(result, Err(hip3_journal::EnqueueError::Closed)));
+    let queued = writer.stats();
+    assert_eq!(queued.enqueued, 0);
+    assert_eq!(queued.written, 0);
+    assert_eq!(queued.dropped, 1);
+    assert_eq!(queued.write_errors, 0);
+    assert_eq!(queue.stats().dropped, 1);
+    assert!(queue.stats().closed);
+
+    let stats = writer.shutdown().await.expect("shutdown closed journal");
+    assert_eq!(stats.enqueued, 0);
+    assert_eq!(stats.written, 0);
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.write_errors, 0);
+    std::fs::remove_dir_all(root).expect("remove journal test directory");
+}
+
+#[tokio::test]
+async fn flush_and_sync_make_accepted_frames_readable_before_shutdown() {
+    let root = temp_dir("flush-sync");
+    let config = JournalConfig {
+        flush_interval: Duration::from_secs(60),
+        flush_bytes: usize::MAX,
+        ..JournalConfig::default()
+    };
+    let writer = JournalWriter::open_with_config(&root, config).await.expect("open journal");
+    let first = JournalRecord::new(
+        1,
+        None,
+        JournalSource::Status,
+        None,
+        SamplePayload { name: "flush".to_owned(), value: 1 },
+    );
+    let second = JournalRecord::new(
+        2,
+        None,
+        JournalSource::Status,
+        None,
+        SamplePayload { name: "sync".to_owned(), value: 2 },
+    );
+    assert!(writer.try_enqueue(first.clone()).expect("enqueue flush frame"));
+    writer.flush().await.expect("flush userspace buffers");
+    let path = stream_path(&root, "feed-status.msgpack");
+    let after_flush: Vec<JournalRecord<SamplePayload>> =
+        read_records_from_path(&path).expect("read flushed frame");
+    assert_eq!(after_flush, vec![first.clone()]);
+
+    assert!(writer.try_enqueue(second.clone()).expect("enqueue sync frame"));
+    writer.sync().await.expect("sync append file");
+    let after_sync: Vec<JournalRecord<SamplePayload>> =
+        read_records_from_path(&path).expect("read synced frames");
+    assert_eq!(after_sync, vec![first, second]);
+
+    let stats = writer.shutdown().await.expect("shutdown flushed journal");
+    assert_eq!(stats.enqueued, 2);
+    assert_eq!(stats.written, 2);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.write_errors, 0);
+    std::fs::remove_dir_all(root).expect("remove journal test directory");
+}
+
 #[test]
 fn frame_reader_ignores_incomplete_final_header_and_payload() {
     let first = encode_named(&SamplePayload { name: "first".to_owned(), value: 1 }, 1024).expect("encode first");
@@ -104,12 +225,29 @@ async fn bounded_try_enqueue_reports_drops_and_writes_without_waiting() {
     }
     let queued = writer.stats();
     assert_eq!(queued.enqueued, 8);
+    assert_eq!(queued.written, 0);
     assert_eq!(queued.dropped, 7);
+    assert_eq!(queued.write_errors, 0);
 
     writer.flush().await.expect("flush bounded journal");
     let stats = writer.shutdown().await.expect("shutdown bounded journal");
     assert_eq!(stats.enqueued, 8);
     assert_eq!(stats.written, 1);
     assert_eq!(stats.dropped, 7);
+    assert_eq!(stats.write_errors, 0);
+    let path = stream_path(&root, "feed-status.msgpack");
+    let records: Vec<JournalRecord<SamplePayload>> =
+        read_records_from_path(path).expect("read final overflow survivor");
+    assert_eq!(
+        records,
+        vec![JournalRecord::new(
+            7,
+            None,
+            JournalSource::Status,
+            None,
+            SamplePayload { name: "status-7".to_owned(), value: 7 },
+        )]
+    );
+
     std::fs::remove_dir_all(root).expect("remove journal test directory");
 }
