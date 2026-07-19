@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hip3-types", "crates/hip3-feed", "crates/hip3-feed-ws", "crates/hip3-journal"]
+members = ["crates/hip3-types", "crates/hip3-feed", "crates/hip3-feed-ws", "crates/hip3-journal", "crates/hip3-clickhouse"]
 
 [workspace.package]
 edition = "2021"

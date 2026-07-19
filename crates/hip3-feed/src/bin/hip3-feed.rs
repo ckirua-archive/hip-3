@@ -1,11 +1,13 @@
+use hip3_clickhouse::{ClickHouseConfig, ClickHouseConfigError, ClickHouseError, ClickHouseWriter};
 use hip3_feed::{
-    normalize_frame, ClientError, FeedConfig, FeedEventFanout, FeedRuntime, FeedRuntimeError,
-    FanoutError, MetadataDiscovery, MetadataError, Normalized, NormalizeError,
+    normalize_frame, ClientError, FanoutError, FeedConfig, FeedEventFanout, FeedRuntime,
+    FeedRuntimeError, JournalSink, MetadataDiscovery, MetadataError, NormalizeError, Normalized,
 };
-use hip3_journal::{JournalConfig, JournalError, JournalWriter};
 use hip3_feed_ws::{
     encode_subscription_request, LiveWebSocketConfig, LiveWebSocketEvent, LiveWebSocketRunner,
 };
+use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter};
+use hip3_types::{FeedEvent, JournalRecord};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +20,10 @@ use tokio::task::JoinSet;
 enum StartupError {
     #[error("feed configuration failed: {0}")]
     Config(#[from] hip3_feed::ConfigError),
+    #[error("ClickHouse configuration failed: {0}")]
+    ClickHouseConfig(#[from] ClickHouseConfigError),
+    #[error("ClickHouse startup failed: {0}")]
+    ClickHouse(#[from] ClickHouseError),
     #[error("initial metadata discovery failed: {0}")]
     Metadata(#[from] MetadataError),
     #[error("feed runtime construction failed: {0}")]
@@ -28,6 +34,26 @@ enum StartupError {
     Io(#[from] io::Error),
     #[error("feed runtime failed: {0}")]
     Run(#[from] RunError),
+}
+
+struct ClickHouseSink(Arc<ClickHouseWriter>);
+
+impl JournalSink for ClickHouseSink {
+    fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> Result<bool, EnqueueError> {
+        Ok(self.0.try_enqueue(record))
+    }
+}
+
+struct CompositeSink(Vec<Arc<dyn JournalSink>>);
+
+impl JournalSink for CompositeSink {
+    fn try_enqueue(&self, record: JournalRecord<FeedEvent>) -> Result<bool, EnqueueError> {
+        let mut accepted = false;
+        for sink in &self.0 {
+            accepted |= sink.try_enqueue(record.clone())?;
+        }
+        Ok(accepted)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -61,10 +87,15 @@ async fn run() -> Result<(), StartupError> {
     // process never advertises an empty or partial market universe.
     let discovery = MetadataDiscovery::new(config.info_url.clone())?;
     let snapshot = discovery.discover().await?;
-    eprintln!("hip3-feed: discovered {} active/known symbols", snapshot.registry.len());
-
+    eprintln!(
+        "hip3-feed: discovered {} active/known symbols",
+        snapshot.registry.len()
+    );
     let mut runtime = FeedRuntime::new(snapshot.clone())?;
-    eprintln!("hip3-feed: complete subscription set has {} channels", runtime.core().desired_subscriptions().len());
+    eprintln!(
+        "hip3-feed: complete subscription set has {} channels",
+        runtime.core().desired_subscriptions().len()
+    );
 
     let journal_writer = if let Some(root) = config.journal_dir.as_ref() {
         let writer = JournalWriter::open_with_config(
@@ -78,13 +109,32 @@ async fn run() -> Result<(), StartupError> {
         )
         .await?;
         let writer = Arc::new(writer);
-        runtime = runtime.with_journal_writer(Arc::clone(&writer));
-        eprintln!("hip3-feed: journaling enabled at {}", root.display());
+        eprintln!("hip3-feed: local journaling enabled at {}", root.display());
         Some(writer)
     } else {
-        eprintln!("hip3-feed: journaling disabled");
+        eprintln!("hip3-feed: local journaling disabled");
         None
     };
+
+    let clickhouse_writer = if let Some(clickhouse_config) = ClickHouseConfig::from_env()? {
+        let writer = Arc::new(ClickHouseWriter::connect(clickhouse_config).await?);
+        eprintln!("hip3-feed: ClickHouse persistence enabled (database hyperliquid)");
+        Some(writer)
+    } else {
+        eprintln!("hip3-feed: ClickHouse persistence disabled");
+        None
+    };
+
+    let mut sinks: Vec<Arc<dyn JournalSink>> = Vec::new();
+    if let Some(writer) = journal_writer.as_ref() {
+        sinks.push(writer.clone());
+    }
+    if let Some(writer) = clickhouse_writer.as_ref() {
+        sinks.push(Arc::new(ClickHouseSink(writer.clone())));
+    }
+    if !sinks.is_empty() {
+        runtime.set_journal_sink(Some(Arc::new(CompositeSink(sinks))));
+    }
 
     let fanout = FeedEventFanout::new(config.trade_ring_capacity);
     let initial_symbols = hip3_types::FeedEvent::SymbolsSnapshot {
@@ -94,10 +144,14 @@ async fn run() -> Result<(), StartupError> {
     fanout.set_snapshot_hook(move |_| vec![initial_symbols.clone()]);
 
     let listener = TcpListener::bind((config.listen_host.as_str(), config.listen_port)).await?;
-    eprintln!("hip3-feed: TCP server listening on {}", listener.local_addr()?);
+    eprintln!(
+        "hip3-feed: TCP server listening on {}",
+        listener.local_addr()?
+    );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_fanout = fanout.clone();
-    let server_task = tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
+    let server_task =
+        tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
 
     let result = if config.live {
         tokio::select! {
@@ -121,13 +175,26 @@ async fn run() -> Result<(), StartupError> {
         Err(error) => eprintln!("hip3-feed: TCP server task failed: {error}"),
     }
 
+    runtime.set_journal_sink(None);
     if let Some(writer) = journal_writer {
-        runtime.set_journal_sink(None);
         if let Ok(writer) = Arc::try_unwrap(writer) {
             writer.flush().await.map_err(StartupError::Journal)?;
             writer.shutdown().await.map_err(StartupError::Journal)?;
         } else {
-            eprintln!("hip3-feed: journal writer still referenced; queue flush delegated to its task");
+            eprintln!("hip3-feed: local journal writer still referenced; queue flush delegated to its task");
+        }
+    }
+    if let Some(writer) = clickhouse_writer {
+        if let Ok(writer) = Arc::try_unwrap(writer) {
+            let stats = writer.shutdown().await?;
+            eprintln!(
+                "hip3-feed: ClickHouse persistence stopped (written={} failed={} dropped={})",
+                stats.written, stats.failed, stats.dropped
+            );
+        } else {
+            eprintln!(
+                "hip3-feed: ClickHouse writer still referenced; queue flush delegated to its task"
+            );
         }
     }
 
@@ -154,20 +221,31 @@ async fn run_live(
         let mut runner = match LiveWebSocketRunner::connect(websocket_config.clone()).await {
             Ok(runner) => runner,
             Err(error) => {
-                eprintln!("hip3-feed: websocket connect failed: {error}; retrying in {:?}", reconnect_delay);
+                eprintln!(
+                    "hip3-feed: websocket connect failed: {error}; retrying in {:?}",
+                    reconnect_delay
+                );
                 tokio::time::sleep(reconnect_delay).await;
                 reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
                 continue;
             }
         };
 
-        let desired = runtime.core().desired_subscriptions().iter().cloned().collect::<Vec<_>>();
+        let desired = runtime
+            .core()
+            .desired_subscriptions()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let requests = desired
             .iter()
             .map(encode_subscription_request)
             .collect::<Result<Vec<_>, _>>()?;
         if let Err(error) = runner.run(requests).await {
-            eprintln!("hip3-feed: initial websocket subscribe failed: {error}; reconnecting in {:?}", reconnect_delay);
+            eprintln!(
+                "hip3-feed: initial websocket subscribe failed: {error}; reconnecting in {:?}",
+                reconnect_delay
+            );
             runtime.record_reconnect();
             tokio::time::sleep(reconnect_delay).await;
             reconnect_delay = bounded_backoff(reconnect_delay, config.reconnect_backoff.max);
@@ -242,7 +320,9 @@ fn process_frame(
 ) -> Result<(), RunError> {
     let received_at = now_ms();
     for item in normalize_frame(frame, runtime.registry(), received_at)? {
-        let Normalized::Event(event) = item else { continue };
+        let Normalized::Event(event) = item else {
+            continue;
+        };
         runtime.ingest(event.clone())?;
         fanout.try_publish(&event)?;
     }
@@ -279,8 +359,13 @@ async fn serve_client(stream: TcpStream, fanout: FeedEventFanout) {
     let result = hip3_feed::writer_loop(receiver, stream).await;
     fanout.remove_client(client_id);
     match result {
-        Ok(stats) => eprintln!("hip3-feed: TCP client {client_id} ended after {} events", stats.written),
-        Err(ClientError::Write { source, .. }) => eprintln!("hip3-feed: TCP client {client_id} write failed: {source}"),
+        Ok(stats) => eprintln!(
+            "hip3-feed: TCP client {client_id} ended after {} events",
+            stats.written
+        ),
+        Err(ClientError::Write { source, .. }) => {
+            eprintln!("hip3-feed: TCP client {client_id} write failed: {source}")
+        }
     }
 }
 
@@ -289,5 +374,8 @@ fn bounded_backoff(current: Duration, maximum: Duration) -> Duration {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

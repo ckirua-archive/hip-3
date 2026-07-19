@@ -25,6 +25,17 @@ Load configuration from the process environment with `FeedConfig::from_env()`.
 | `HL_RECONNECT_BACKOFF_MAX_MS` | `30000` | Maximum reconnect delay |
 | `HL_FEED_LIVE` | `false` | Enable live WebSocket/runtime execution |
 
+| `CLICKHOUSE_HOST` | unset | Enables ClickHouse persistence; host or URL |
+| `CLICKHOUSE_PORT` | `8123` | ClickHouse port; `9000` automatically uses HTTP port `8123` |
+| `CLICKHOUSE_USER` | `default` | ClickHouse HTTP user |
+| `CLICKHOUSE_PASSWORD` | empty | ClickHouse HTTP password |
+| `CLICKHOUSE_DATABASE` | `hyperliquid` | Target database |
+| `CLICKHOUSE_QUEUE_CAPACITY` | `16384` | Bounded event queue |
+| `CLICKHOUSE_BATCH_SIZE` | `256` | JSONEachRow batch size |
+| `CLICKHOUSE_FLUSH_INTERVAL_MS` | `250` | Maximum batch wait |
+
+When enabled, startup creates `hyperliquid.feed_events` if needed. Events are written as append-only JSONEachRow rows with queryable source, market, and timestamp columns plus the exact normalized event payload. The writer is asynchronous and bounded; dropped or failed rows are reported during shutdown.
+
 The `HIP3_*` and legacy `HL_*` aliases accepted by `FeedConfig` remain available for deployment compatibility. The feed has no private credentials and must not submit OMS orders.
 
 ## Runtime safety
