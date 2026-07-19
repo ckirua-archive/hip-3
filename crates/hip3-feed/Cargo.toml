@@ -1,0 +1,17 @@
+[package]
+name = "hip3-feed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hip3-types = { path = "../hip3-types" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+rmp-serde.workspace = true
+bytes.workspace = true
+hip3-feed-ws = { path = "../hip3-feed-ws" }
+hip3-journal = { path = "../hip3-journal" }
+thiserror.workspace = true

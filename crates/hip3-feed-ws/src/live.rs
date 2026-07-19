@@ -1,0 +1,222 @@
+//! Async public websocket transport.
+//!
+//! This module intentionally stops at transport and wire decoding.  Subscription
+//! state, feed-core mutation, and reconnect policy remain the responsibility of a
+//! runtime orchestrator.
+
+use crate::decode::{decode_frame, DecodeError, DecodedFrame};
+use futures_util::{SinkExt, StreamExt};
+use std::fmt;
+use tokio::net::TcpStream;
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use thiserror::Error;
+
+pub const MAINNET_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
+pub const TESTNET_WS_URL: &str = "wss://api.hyperliquid-testnet.xyz/ws";
+
+/// Connection settings.  A URL is kept as a string because the websocket
+/// library performs the authoritative URL and TLS validation during connect.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveWebSocketConfig {
+    pub url: String,
+}
+
+impl LiveWebSocketConfig {
+    pub fn mainnet() -> Self { Self { url: MAINNET_WS_URL.to_owned() } }
+    pub fn testnet() -> Self { Self { url: TESTNET_WS_URL.to_owned() } }
+    pub fn url(url: impl Into<String>) -> Self { Self { url: url.into() } }
+}
+
+impl Default for LiveWebSocketConfig {
+    fn default() -> Self { Self::mainnet() }
+}
+
+#[derive(Debug, Error)]
+pub enum LiveWebSocketError {
+    #[error("websocket connection failed: {0}")]
+    Connect(String),
+    #[error("websocket send failed: {0}")]
+    Send(String),
+    #[error("websocket receive failed: {0}")]
+    Receive(String),
+    #[error("websocket is closed")]
+    Closed,
+    #[error("websocket frame decode failed: {0}")]
+    Decode(#[from] DecodeError),
+}
+
+/// A close indication returned by the peer.  `reason` is preserved verbatim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloseInfo {
+    pub code: Option<u16>,
+    pub reason: Option<String>,
+}
+
+/// Inbound transport events. Text frames are decoded before they are returned;
+/// control frames are exposed so an orchestrator can record heartbeats and close
+/// transitions without depending on tungstenite types.
+pub enum LiveWebSocketEvent {
+    Frame(Box<DecodedFrame>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(CloseInfo),
+}
+
+/// One connected public websocket.
+pub struct LiveWebSocket {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    closed: bool,
+}
+
+impl fmt::Debug for LiveWebSocket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("LiveWebSocket").field("closed", &self.closed).finish_non_exhaustive()
+    }
+}
+
+impl LiveWebSocket {
+    /// Connect using the supplied endpoint configuration.
+    pub async fn connect(config: LiveWebSocketConfig) -> Result<Self, LiveWebSocketError> {
+        let (socket, _) = connect_async(config.url.as_str())
+            .await
+            .map_err(|error| LiveWebSocketError::Connect(error.to_string()))?;
+        Ok(Self { socket, closed: false })
+    }
+
+    pub async fn connect_mainnet() -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::mainnet()).await }
+    pub async fn connect_testnet() -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::testnet()).await }
+    pub async fn connect_url(url: impl Into<String>) -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::url(url)).await }
+
+    pub fn is_closed(&self) -> bool { self.closed }
+
+    /// Send one already-encoded subscription or unsubscription request.
+    pub async fn send_text(&mut self, text: impl Into<String>) -> Result<(), LiveWebSocketError> {
+        if self.closed { return Err(LiveWebSocketError::Closed); }
+        self.socket
+            .send(Message::text(text))
+            .await
+            .map_err(|error| LiveWebSocketError::Send(error.to_string()))
+    }
+
+    pub async fn send_subscription(&mut self, request: impl Into<String>) -> Result<(), LiveWebSocketError> {
+        self.send_text(request).await
+    }
+
+    pub async fn send_ping(&mut self, payload: impl Into<Vec<u8>>) -> Result<(), LiveWebSocketError> {
+        if self.closed { return Err(LiveWebSocketError::Closed); }
+        self.socket
+            .send(Message::Ping(payload.into()))
+            .await
+            .map_err(|error| LiveWebSocketError::Send(error.to_string()))
+    }
+
+    pub async fn close(&mut self) -> Result<(), LiveWebSocketError> {
+        if self.closed { return Ok(()); }
+        self.socket
+            .send(Message::Close(None))
+            .await
+            .map_err(|error| LiveWebSocketError::Send(error.to_string()))?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Receive and decode the next inbound frame. `None` means the underlying
+    /// stream ended without a protocol close frame.
+    pub async fn next_event(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> {
+        if self.closed { return Ok(None); }
+        let Some(message) = self.socket.next().await else {
+            self.closed = true;
+            return Ok(None);
+        };
+        match message.map_err(|error| LiveWebSocketError::Receive(error.to_string()))? {
+            Message::Text(text) => Ok(Some(LiveWebSocketEvent::Frame(Box::new(decode_frame(text.as_ref())?)))),
+            Message::Ping(payload) => {
+                // tungstenite queues automatic pongs, but explicitly sending one
+                // also works for custom/proxy streams and makes the contract clear.
+                self.socket
+                    .send(Message::Pong(payload.clone()))
+                    .await
+                    .map_err(|error| LiveWebSocketError::Send(error.to_string()))?;
+                Ok(Some(LiveWebSocketEvent::Ping(payload.to_vec())))
+            }
+            Message::Pong(payload) => Ok(Some(LiveWebSocketEvent::Pong(payload.to_vec()))),
+            Message::Close(frame) => {
+                self.closed = true;
+                let info = frame.map(|frame| CloseInfo {
+                    code: Some(u16::from(frame.code)),
+                    reason: Some(frame.reason.to_string()),
+                }).unwrap_or(CloseInfo { code: None, reason: None });
+                Ok(Some(LiveWebSocketEvent::Close(info)))
+            }
+            Message::Binary(_) => Err(LiveWebSocketError::Receive("unexpected binary websocket frame".to_owned())),
+            Message::Frame(_) => Err(LiveWebSocketError::Receive("unexpected raw websocket frame".to_owned())),
+        }
+    }
+
+
+    pub async fn next_frame(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
+    pub async fn recv(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next_event().await }
+}
+
+/// A small runner facade for orchestrators. It sends caller-provided requests,
+/// then yields events one at a time; no strategy or subscription state is hidden
+/// inside this type.
+pub struct LiveWebSocketRunner {
+    websocket: LiveWebSocket,
+}
+
+impl fmt::Debug for LiveWebSocketRunner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("LiveWebSocketRunner").field("websocket", &self.websocket).finish()
+    }
+}
+impl LiveWebSocketRunner {
+    pub fn new(websocket: LiveWebSocket) -> Self { Self { websocket } }
+
+    pub async fn connect_with_requests<I, S>(config: LiveWebSocketConfig, requests: I) -> Result<Self, LiveWebSocketError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut runner = Self::connect(config).await?;
+        runner.subscribe_requests(requests).await?;
+        Ok(runner)
+    }
+
+    /// Send the initial request set. Subsequent calls are allowed and simply
+    /// send another set of caller-owned wire requests.
+    pub async fn run<I, S>(&mut self, requests: I) -> Result<(), LiveWebSocketError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.subscribe_requests(requests).await
+    }
+
+    pub async fn connect(config: LiveWebSocketConfig) -> Result<Self, LiveWebSocketError> {
+        Ok(Self { websocket: LiveWebSocket::connect(config).await? })
+    }
+
+    pub async fn connect_mainnet() -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::mainnet()).await }
+    pub async fn connect_testnet() -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::testnet()).await }
+    pub async fn connect_url(url: impl Into<String>) -> Result<Self, LiveWebSocketError> { Self::connect(LiveWebSocketConfig::url(url)).await }
+
+    pub async fn subscribe_requests<I, S>(&mut self, requests: I) -> Result<(), LiveWebSocketError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for request in requests { self.websocket.send_text(request).await?; }
+        Ok(())
+    }
+
+    pub async fn next(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.websocket.next_event().await }
+    pub async fn next_event(&mut self) -> Result<Option<LiveWebSocketEvent>, LiveWebSocketError> { self.next().await }
+    pub fn websocket(&self) -> &LiveWebSocket { &self.websocket }
+    pub fn websocket_mut(&mut self) -> &mut LiveWebSocket { &mut self.websocket }
+    pub fn into_websocket(self) -> LiveWebSocket { self.websocket }
+}
+
+/// Re-export the decoder error at the transport boundary for convenient runtime
+/// error handling.
+pub type WebSocketDecodeError = DecodeError;
