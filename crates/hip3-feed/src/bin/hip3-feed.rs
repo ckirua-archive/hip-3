@@ -562,6 +562,7 @@ enum SlotEvent {
 }
 const MAX_REJECTED_SUBSCRIPTION_RETRIES: u32 = 3;
 const MIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MISSING_ACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 struct RejectedSubscription {
@@ -1107,6 +1108,9 @@ async fn run_slot(
                 continue;
             }
         }
+        let mut missing_ack_retry = tokio::time::interval(MISSING_ACK_RETRY_INTERVAL);
+        missing_ack_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        missing_ack_retry.tick().await;
         loop {
             if initial_rejection_exhausted {
                 break;
@@ -1122,6 +1126,25 @@ async fn run_slot(
             let retry_sleep = tokio::time::sleep_until(retry_deadline);
             tokio::pin!(retry_sleep);
             tokio::select! {
+                _ = missing_ack_retry.tick() => {
+                    let missing = sent
+                        .difference(&acknowledged)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        match send_slot_requests(&mut runner, missing, true).await {
+                            Ok(report) => {
+                                if !report.is_empty() && events.send(SlotEvent::Refresh(report)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("hip3-feed: {slot:?} missing acknowledgement retry failed: {error}");
+                                break;
+                            }
+                        }
+                    }
+                }
                 _ = &mut retry_sleep => {
                     let now = tokio::time::Instant::now();
                     let retry_keys = rejected
