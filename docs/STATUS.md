@@ -1,6 +1,6 @@
 # HIP-3 implementation status
 
-**Status date:** 2026-07-20
+**Status date:** 2026-07-21
 **Branch:** `main`
 **Validation baseline:** `a3dd774` (replay batching and reconnect acknowledgement retry merged)
 
@@ -64,6 +64,21 @@ letters, persistence failures, journal growth, and stale event age.
 - No full-universe depth firehose.
 - `l2Book` and `trades` remain limited to the configured instrument allowlist.
 - Private OMS, signing, strategy, and live execution are separate scope.
+
+## Persistence hygiene
+
+The export-then-purge cleanup was completed on 2026-07-21:
+
+- Retained canonical ClickHouse database:
+  `hyperliquid_deploy_soak_20260720`.
+- Retained live journal:
+  `/var/lib/hip3-feed/journal`.
+- Retained final evidence:
+  `/var/lib/hip3-feed/final-evidence-20260721.json`.
+- Purged disposable acceptance databases, stale journal archives, generated
+  build output, and temporary soak/replay artifacts.
+- Final verification after cleanup: systemd active, `/readyz` ready, and the
+  repository clean and synchronized with `origin/main`.
 
 ## Verification status
 
