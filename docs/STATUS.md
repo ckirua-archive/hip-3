@@ -59,10 +59,15 @@ Production alerts must cover readiness loss, nonzero pending subscriptions after
 the reconnect recovery window, unknown symbols, journal queue drops, dead
 letters, persistence failures, journal growth, and stale event age.
 
-### Intentional public-data boundaries
+### Public-data universe
 
-- No full-universe depth firehose.
-- `l2Book` and `trades` remain limited to the configured instrument allowlist.
+- Depth and trades are subscribed for every active market in the discovered
+  registry; there is no instrument allowlist.
+- The discovered universe includes HYPE perpetual, HYPE spot, and every
+  non-delisted HIP-3 perpetual returned by metadata.
+- Global `allMids` and `allDexsAssetCtxs` remain enabled for broad coverage.
+- No full-universe *beyond the discovered active registry* is intended; the
+  service does not subscribe to unsupported or delisted markets.
 - Private OMS, signing, strategy, and live execution are separate scope.
 
 ## Persistence hygiene
