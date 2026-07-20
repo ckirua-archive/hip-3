@@ -2,7 +2,7 @@
 
 **Status date:** 2026-07-20
 **Branch:** `phase/production-validation`
-**Validation baseline:** `f234302` (pre-fix deployment finding)
+**Validation baseline:** `07b87cd` (corrected deployment fixes; pre-fix evidence retained below)
 
 ## Current scope
 
@@ -23,9 +23,31 @@ The repository currently provides the public market-data and persistence slice o
 
 ## Verification status
 
-Deployment readiness is **not established**. The parent verification must prove a
-clean SIGINT exit, bounded drain completion, and zero unexplained persistence
-reconciliation gaps before this status can change to deployment-ready.
+The corrected deployment is installed and running under systemd on the local
+host. It reached `/readyz` with `status=ready`, `metadata_ready=true`,
+`subscriptions_ready=true`, and `unknown_symbols_total=0`. A fresh isolated
+ClickHouse database and journal were used for the corrected acceptance.
+
+The initial soak is running against `hyperliquid_deploy_soak_20260720`; evidence
+is being appended to `/var/tmp/hip3-fixed-deployment-soak.tsv`. The first
+three one-minute samples remained systemd-active and ready, with zero unknown
+symbols and zero reconnects. This is an in-progress soak, not yet a multi-hour
+reliability claim.
+
+### Corrected deployment acceptance
+
+- Build/install: release `hip3-feed` installed at `/opt/hip3/bin/hip3-feed`.
+- Clean start: ready after the initial 353-channel subscription set.
+- Clean stop: systemd `Result=success`, `ExecMainStatus=0`; persistence logged
+  `written=37570 failed=0 dropped=0`.
+- Fresh reconciliation: raw-only rows were limited to the intentional
+  `SymbolsSnapshot`; unexpected raw-only rows were zero; checkpoints and dead
+  letters were zero.
+
+Deployment-ready status is **provisionally healthy; long-duration soak
+incomplete**. Do not report the multi-hour reliability phase as complete until
+the soak has run for the selected operational duration and its final
+reconciliation has been captured.
 
 ### Pre-fix systemd finding (not a pass)
 
