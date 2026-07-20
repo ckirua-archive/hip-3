@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -126,11 +127,15 @@ enum RunError {
     Io(#[from] io::Error),
 }
 
+// Health snapshots are diagnostic; readiness transitions still bypass this cap.
+const HEALTH_PUBLICATION_INTERVAL_MS: u64 = 100;
+
 #[derive(Clone)]
 struct ObservabilityState {
     metrics: FeedMetrics,
     readiness: Arc<RwLock<ReadinessState>>,
     health: Arc<RwLock<Option<HealthSnapshot>>>,
+    health_publication: Arc<HealthPublication>,
 }
 
 impl ObservabilityState {
@@ -139,6 +144,100 @@ impl ObservabilityState {
             metrics: FeedMetrics::new(),
             readiness: Arc::new(RwLock::new(ReadinessState::default())),
             health: Arc::new(RwLock::new(None)),
+            health_publication: Arc::new(HealthPublication::new()),
+        }
+    }
+
+    fn request_health_publication(&self) {
+        self.health_publication.request();
+    }
+}
+
+struct HealthPublication {
+    started_at: Instant,
+    last_published_ms: AtomicU64,
+    last_subscriptions_ready: AtomicBool,
+    force_publication: AtomicBool,
+    subscriptions_changed: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HealthPublicationDecision {
+    publish: bool,
+    readiness_transition: bool,
+}
+
+impl HealthPublication {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_published_ms: AtomicU64::new(0),
+            last_subscriptions_ready: AtomicBool::new(false),
+            force_publication: AtomicBool::new(true),
+            subscriptions_changed: AtomicBool::new(false),
+        }
+    }
+
+    fn request(&self) {
+        self.force_publication.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_subscriptions_changed(&self) {
+        self.subscriptions_changed.store(true, Ordering::SeqCst);
+    }
+
+    fn needs_evaluation(&self) -> bool {
+        self.force_publication.load(Ordering::SeqCst)
+            || self.subscriptions_changed.load(Ordering::SeqCst)
+            || self.started_at.elapsed().as_millis() as u64
+                >= self
+                    .last_published_ms
+                    .load(Ordering::SeqCst)
+                    .saturating_add(HEALTH_PUBLICATION_INTERVAL_MS)
+    }
+    fn due(&self, subscriptions_ready: bool) -> HealthPublicationDecision {
+        self.subscriptions_changed.store(false, Ordering::SeqCst);
+        self.due_at(
+            subscriptions_ready,
+            self.started_at.elapsed().as_millis() as u64,
+        )
+    }
+
+    fn due_at(
+        &self,
+        subscriptions_ready: bool,
+        elapsed_ms: u64,
+    ) -> HealthPublicationDecision {
+        let readiness_transition = self
+            .last_subscriptions_ready
+            .swap(subscriptions_ready, Ordering::SeqCst)
+            != subscriptions_ready;
+        if readiness_transition {
+            self.request();
+        }
+
+        if self.force_publication.swap(false, Ordering::SeqCst) {
+            self.last_published_ms.store(elapsed_ms, Ordering::SeqCst);
+            return HealthPublicationDecision {
+                publish: true,
+                readiness_transition,
+            };
+        }
+
+        let previous = self.last_published_ms.load(Ordering::SeqCst);
+        if elapsed_ms.saturating_sub(previous) < HEALTH_PUBLICATION_INTERVAL_MS {
+            return HealthPublicationDecision {
+                publish: false,
+                readiness_transition,
+            };
+        }
+        let published = self
+            .last_published_ms
+            .compare_exchange(previous, elapsed_ms, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        HealthPublicationDecision {
+            publish: published,
+            readiness_transition,
         }
     }
 }
@@ -296,6 +395,7 @@ async fn run() -> Result<(), StartupError> {
         let mut readiness = observability.readiness.write().await;
         readiness.metadata_ready = true;
     }
+    observability.request_health_publication();
     eprintln!(
         "hip3-feed: complete subscription set has {} channels",
         runtime.core().desired_subscriptions().len()
@@ -378,6 +478,7 @@ async fn run() -> Result<(), StartupError> {
     structured_log("info", "tcp_listening", json!({"address": listener.local_addr()?.to_string()}));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_fanout = fanout.clone();
+    observability.request_health_publication();
     let server_task =
         tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
     let result = if config.live {
@@ -1238,6 +1339,7 @@ async fn run_live(
                             subscription_state.on_disconnect();
                             observability.metrics.record_reconnect();
                             observability.readiness.write().await.subscriptions_ready = false;
+                            observability.request_health_publication();
                             publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
                         }
                     }
@@ -1253,12 +1355,15 @@ async fn run_live(
                             }
                             runtime.apply_metadata_snapshot(snapshot, received_at)?;
                             subscription_state.reconcile(runtime.registry());
-                            let mut readiness = observability.readiness.write().await;
-                            readiness.metadata_ready = true;
-                            readiness.last_error = None;
+                            {
+                                let mut readiness = observability.readiness.write().await;
+                                readiness.metadata_ready = true;
+                                readiness.last_error = None;
+                            }
                             observability.metrics.set_subscription_pending(
                                 subscription_state.missing_acknowledgements().len() as u64
                             );
+                            observability.request_health_publication();
                             let after = runtime.core().desired_subscriptions();
                             let (global_before, market_before) = hip3_feed::orchestrator::partition_subscriptions(&before);
                             let (global_after, market_after) = hip3_feed::orchestrator::partition_subscriptions(after);
@@ -1271,10 +1376,13 @@ async fn run_live(
                             publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
                         }
                         Err(error) => {
-                            let mut readiness = observability.readiness.write().await;
-                            readiness.metadata_ready = false;
-                            readiness.last_error = Some("metadata refresh failed".to_owned());
+                            {
+                                let mut readiness = observability.readiness.write().await;
+                                readiness.metadata_ready = false;
+                                readiness.last_error = Some("metadata refresh failed".to_owned());
+                            }
                             structured_log("warn", "metadata_refresh_failed", json!({"error": safe_error(&error)}));
+                            observability.request_health_publication();
                             publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
                         }
                     }
@@ -1298,6 +1406,20 @@ async fn publish_health(
     timestamps: &EventTimestamps,
     monitor: &FeedHealthMonitor,
 ) {
+    if !observability.health_publication.needs_evaluation() {
+        return;
+    }
+    let subscriptions_ready = !subscriptions.desired().is_empty()
+        && subscriptions.missing_acknowledgements().is_empty();
+    let decision = observability.health_publication.due(subscriptions_ready);
+    if decision.readiness_transition {
+        let mut readiness = observability.readiness.write().await;
+        readiness.subscriptions_ready = subscriptions_ready;
+    }
+    if !decision.publish {
+        return;
+    }
+
     let runtime_health = runtime.health();
     let mut observation = HealthObservation::new(
         now_ms(),
@@ -1316,12 +1438,6 @@ async fn publish_health(
         .unwrap_or_default();
     observation.fanout = hip3_feed::FanoutHealth::default();
     let snapshot = monitor.evaluate(&observation);
-    let subscriptions_ready = !subscriptions.desired().is_empty()
-        && subscriptions.missing_acknowledgements().is_empty();
-    {
-        let mut readiness = observability.readiness.write().await;
-        readiness.subscriptions_ready = subscriptions_ready;
-    }
     *observability.health.write().await = Some(snapshot);
 }
 
@@ -1362,6 +1478,7 @@ async fn process_frame(
             observability.metrics.set_subscription_pending(
                 subscriptions.missing_acknowledgements().len() as u64
             );
+            observability.health_publication.mark_subscriptions_changed();
         }
         observability.metrics.record_event_age_ms(0);
         let ingest = runtime.ingest(event.clone())?;
@@ -1438,6 +1555,27 @@ mod initial_subscription_diagnostics_tests {
             format_initial_subscription_progress(SlotId::Market, 32, 97, 4),
             "Market initial subscription progress sent=32/97 inbound_serviced=4"
         );
+    }
+}
+
+#[cfg(test)]
+mod health_publication_tests {
+    use super::HealthPublication;
+
+    #[test]
+    fn publication_is_throttled_but_readiness_transitions_are_immediate() {
+        let gate = HealthPublication::new();
+        assert!(gate.due_at(false, 0).publish);
+        assert!(!gate.due_at(false, 99).publish);
+        assert!(gate.due_at(false, 100).publish);
+
+        let transition = gate.due_at(true, 101);
+        assert!(transition.publish);
+        assert!(transition.readiness_transition);
+        assert!(!gate.due_at(true, 150).publish);
+
+        gate.request();
+        assert!(gate.due_at(true, 151).publish);
     }
 }
 
