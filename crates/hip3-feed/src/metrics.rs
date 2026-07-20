@@ -56,6 +56,62 @@ pub struct MetricsSnapshot {
     pub max_fanout_lag_ms: u64,
 }
 
+impl MetricsSnapshot {
+    /// Render the snapshot in the Prometheus text exposition format.
+    ///
+    /// Names are intentionally stable and contain no market, URL, or credential
+    /// labels so this endpoint is safe to expose to a local scraper.
+    pub fn render_prometheus(&self) -> String {
+        use std::fmt::Write;
+        let mut output = String::with_capacity(1024);
+        const METRICS: &[(&str, &str)] = &[
+            ("decoded_events_total", "Decoded websocket frames"),
+            ("normalized_events_total", "Normalized feed events"),
+            ("unknown_symbols_total", "Events for unknown symbols"),
+            ("malformed_payloads_total", "Malformed websocket payloads"),
+            ("subscription_acks_total", "Subscription acknowledgements"),
+            ("subscription_rejects_total", "Rejected subscriptions"),
+            ("subscription_pending", "Subscriptions awaiting acknowledgement"),
+            ("reconnects_total", "Websocket reconnects"),
+            ("event_age_ms", "Most recent event age in milliseconds"),
+            ("max_event_age_ms", "Maximum observed event age in milliseconds"),
+            ("journal_queue_drops_total", "Journal queue drops"),
+            ("journal_writes_total", "Journal writes"),
+            ("fanout_drops_total", "Fanout drops"),
+            ("fanout_lag_ms", "Most recent fanout lag in milliseconds"),
+            ("max_fanout_lag_ms", "Maximum observed fanout lag in milliseconds"),
+        ];
+        let values = [
+            self.decoded_events,
+            self.normalized_events,
+            self.unknown_symbols,
+            self.malformed_payloads,
+            self.subscription_acks,
+            self.subscription_rejects,
+            self.subscription_pending,
+            self.reconnects,
+            self.event_age_ms,
+            self.max_event_age_ms,
+            self.journal_queue_drops,
+            self.journal_writes,
+            self.fanout_drops,
+            self.fanout_lag_ms,
+            self.max_fanout_lag_ms,
+        ];
+        for ((name, help), value) in METRICS.iter().zip(values) {
+            let _ = writeln!(output, "# HELP hip3_feed_{name} {help}");
+            let _ = writeln!(output, "# TYPE hip3_feed_{name} {}", if name.ends_with("_total") { "counter" } else { "gauge" });
+            let _ = writeln!(output, "hip3_feed_{name} {value}");
+        }
+        output
+    }
+}
+
+impl FeedMetrics {
+    /// Render the current point-in-time values for a Prometheus scraper.
+    pub fn render_prometheus(&self) -> String { self.snapshot().render_prometheus() }
+}
+
 /// Descriptive aliases for callers exposing a counter/snapshot API.
 pub type FeedMetricsSnapshot = MetricsSnapshot;
 pub type HealthMetrics = FeedMetrics;
@@ -154,5 +210,24 @@ fn max(counter: &AtomicU64, value: u64) {
             Ok(_) => break,
             Err(observed) => current = observed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FeedMetrics;
+
+    #[test]
+    fn prometheus_rendering_is_stable_and_escapes_no_runtime_data() {
+        let metrics = FeedMetrics::new();
+        metrics.record_decoded_event();
+        metrics.record_reconnect();
+        metrics.set_subscription_pending(2);
+        let rendered = metrics.render_prometheus();
+        assert!(rendered.contains("# TYPE hip3_feed_decoded_events_total counter"));
+        assert!(rendered.contains("hip3_feed_decoded_events_total 1"));
+        assert!(rendered.contains("hip3_feed_subscription_pending 2"));
+        assert!(rendered.contains("hip3_feed_reconnects_total 1"));
+        assert!(!rendered.contains("wss://"));
     }
 }

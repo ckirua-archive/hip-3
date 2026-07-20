@@ -1,7 +1,10 @@
 [Unit]
 Description=HIP-3 public market-data feed
+Documentation=file:///opt/hip3/docs/PRODUCTION_DEPLOYMENT.md
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -9,13 +12,48 @@ User=hip3
 Group=hip3
 WorkingDirectory=/opt/hip3
 EnvironmentFile=/etc/hip3/hip3-feed.env
+# Optional systemd credential env file. %d is the per-service credential
+# directory; the optional file is present only when LoadCredential is configured.
+EnvironmentFile=-%d/clickhouse.env
 ExecStart=/opt/hip3/bin/hip3-feed
 Restart=on-failure
-RestartSec=2
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=45s
+
+# The feed opens one journal file per UTC day and accepts many TCP clients.
+LimitNOFILE=65536
+LimitNPROC=512
+TasksMax=512
+UMask=0027
+
+# StateDirectory is created by systemd before ExecStart as hip3:hip3. The
+# journal writer creates /var/lib/hip3-feed/journal/<UTC-day> as needed.
+StateDirectory=hip3-feed
+StateDirectoryMode=0750
+RuntimeDirectory=hip3-feed
+RuntimeDirectoryMode=0750
+ReadWritePaths=/var/lib/hip3-feed
+
+# Sandboxing leaves the journal state path writable while making the rest of
+# the host filesystem read-only. The service only needs network sockets,
+# DNS, and its state directory; it has no private-ordering credentials.
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/hip3-feed
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

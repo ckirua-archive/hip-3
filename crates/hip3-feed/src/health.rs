@@ -39,6 +39,38 @@ pub struct HealthThresholds {
     pub max_stale_symbols: usize,
 }
 
+/// Process-level startup gates used by the HTTP readiness endpoint.
+///
+/// Liveness is deliberately independent of these gates: a process can be
+/// alive while metadata discovery or websocket subscriptions are recovering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadinessState {
+    pub startup_complete: bool,
+    pub metadata_ready: bool,
+    pub subscriptions_ready: bool,
+    pub last_error: Option<String>,
+}
+
+impl ReadinessState {
+    pub fn ready(&self) -> bool {
+        self.startup_complete && self.metadata_ready && self.subscriptions_ready
+    }
+
+    pub fn reasons(&self) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        if !self.startup_complete {
+            reasons.push("startup");
+        }
+        if !self.metadata_ready {
+            reasons.push("metadata");
+        }
+        if !self.subscriptions_ready {
+            reasons.push("subscriptions");
+        }
+        reasons
+    }
+}
+
 impl Default for HealthThresholds {
     fn default() -> Self {
         Self {
@@ -364,5 +396,24 @@ pub fn evaluate_health(
         fanout: observation.fanout,
         healthy: reasons.is_empty(),
         unhealthy_reasons: reasons,
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::ReadinessState;
+
+    #[test]
+    fn readiness_requires_each_startup_gate() {
+        let mut state = ReadinessState::default();
+        assert!(!state.ready());
+        assert_eq!(state.reasons(), ["startup", "metadata", "subscriptions"]);
+        state.startup_complete = true;
+        state.metadata_ready = true;
+        assert!(!state.ready());
+        assert_eq!(state.reasons(), ["subscriptions"]);
+        state.subscriptions_ready = true;
+        assert!(state.ready());
+        assert!(state.reasons().is_empty());
     }
 }
