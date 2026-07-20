@@ -1,11 +1,10 @@
 # HIP-3 implementation status
 
-**Status date:** 2026-07-19  
-**Branch:** `feat/clickhouse-schema`  
-**Commit:** `c7aad33`  
-**Pull request:** [#2](https://github.com/arathi-mercat/hip-3/pull/2)
+**Status date:** 2026-07-20
+**Branch:** `phase/production-validation`
+**Validation baseline:** `07b87cd` (corrected deployment fixes; pre-fix evidence retained below)
 
-## What is implemented
+## Current scope
 
 The repository currently provides the public market-data and persistence slice of the HIP-3 engine:
 
@@ -19,80 +18,172 @@ The repository currently provides the public market-data and persistence slice o
 - HIP-3 identity normalization. Metadata such as `hyna:BASED` is stored internally as `dex = hyna`, `coin = BASED` and emitted on the wire as `coin = hyna:BASED`.
 - Bounded append-only journals with timed/size-based flushing.
 - Bounded asynchronous ClickHouse JSONEachRow persistence with retries, raw/typed projections, stable `event_id` correlation, checkpoints, and dead-letter structures.
-- Deterministic local tests using fixture metadata, in-memory transports, and a loopback ClickHouse HTTP mock.
+- Health/readiness endpoints, Prometheus metrics, structured lifecycle logs, and a production systemd template.
+- Bounded 30-second metadata and ClickHouse HTTP requests, including persistence shutdown protection.
 
-## Verification completed
+## Verification status
 
-The repository's verification record includes:
+The corrected deployment is installed and running under systemd on the local
+host. It reached `/readyz` with `status=ready`, `metadata_ready=true`,
+`subscriptions_ready=true`, and `unknown_symbols_total=0`. A fresh isolated
+ClickHouse database and journal were used for the corrected acceptance.
 
-- `cargo test --workspace` — 78 passed, 1 ignored.
-- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
-- Isolated deterministic ClickHouse acceptance:
-  - `cargo test -p hip3-clickhouse --test writer_integration` — 6 passed.
-  - Covers raw/typed projections, shared `event_id` joins, raw-only symbols, replay checkpoints, dead letters, retries, shutdown drain, queue drops, and unaccounted-event reconciliation.
-- Journal acceptance: `cargo test -p hip3-journal --test journal_behavior` — 6 passed.
-- Live all-channel smoke against Hyperliquid mainnet:
-  - 353 subscriptions sent.
-  - 1,874 inbound frames serviced during the isolated acceptance run.
-  - No reset at the previously failing HIP-3 `hyna:BASED` request.
-- Fresh ClickHouse database `hyperliquid_acceptance_20260719`:
-  - 213 raw events and 207 mids rows.
-  - 0 missing raw-to-mids `event_id` joins.
-  - 0 checkpoints and 0 dead letters, as expected for a live-only run.
+The initial soak is running against `hyperliquid_deploy_soak_20260720`; evidence
+is being appended to `/var/tmp/hip3-fixed-deployment-soak.tsv`. The first
+three one-minute samples remained systemd-active and ready, with zero unknown
+symbols and zero reconnects. This is an in-progress soak, not yet a multi-hour
+reliability claim.
 
-The local test suite is not a substitute for a production connectivity or durability proof. See [`FEED_RUNTIME.md`](FEED_RUNTIME.md) for the external acceptance queries and operational rules.
+### Corrected deployment acceptance
 
-## Missing before production readiness
+- Build/install: release `hip3-feed` installed at `/opt/hip3/bin/hip3-feed`.
+- Clean start: ready after the initial 353-channel subscription set.
+- Clean stop: systemd `Result=success`, `ExecMainStatus=0`; persistence logged
+  `written=37570 failed=0 dropped=0`.
+- Fresh reconciliation: raw-only rows were limited to the intentional
+  `SymbolsSnapshot`; unexpected raw-only rows were zero; checkpoints and dead
+  letters were zero.
 
-### Merge and deployment
+Deployment-ready status is **provisionally healthy; long-duration soak
+incomplete**. Do not report the multi-hour reliability phase as complete until
+the soak has run for the selected operational duration and its final
+reconciliation has been captured.
 
-- Merge the open pull request and publish a release artifact.
-- Replace deployment placeholders with the target service, filesystem, user, permissions, and secret-management configuration.
-- Document rollback and upgrade procedures.
+### Pre-fix systemd finding (not a pass)
 
-### Long-duration live validation
+The local systemd deployment reached `/readyz`, but it failed acceptance:
 
-- Run a multi-hour feed session.
-- Force and observe WebSocket reconnects.
-- Confirm complete desired-subscription replay after reconnect.
-- Validate metadata refresh while live.
-- Exercise rejected or unavailable subscriptions without losing healthy channels.
+- `hip3_feed_unknown_symbols_total` rose from approximately 40,000 to 59,000
+  within minutes. The configured registry had 116 symbols, while global
+  channels legitimately carried out-of-universe symbols. These are deliberate
+  `Normalized::Ignored` filtering outcomes and must be observable through
+  `hip3_feed_filtered_events_total`, not counted as unknown-symbol failures.
+- On SIGINT, shutdown exceeded `TimeoutStopSec=45s` and systemd sent SIGKILL.
+  This is a failed stop/drain result, not a successful persistence flush.
+- ClickHouse shutdown drained accepted work one row/event at a time and final
+  reconciliation showed 3,007 raw IDs versus 3,006 typed IDs. The missing ID
+  was not durably accounted, so the result is an unexplained reconciliation
+  gap and fails acceptance.
 
-### ClickHouse acceptance
+This finding is retained as the pre-fix baseline at `f234302`; it MUST NOT be
+reported as a successful deployment, soak, or persistence proof.
 
-The deterministic persistence gate is isolated from the feed and from external
-ClickHouse. Run it with a loopback HTTP mock and serialized test execution:
+### Required acceptance evidence
 
-```sh
-cargo test -p hip3-clickhouse --test writer_integration -- --test-threads=1 --nocapture
-```
+The corrected run must retain `/readyz` and `/metrics` evidence, structured
+shutdown logs, final journal and `ClickHouseStats`, systemd stop/exit status,
+and raw/typed/checkpoint/dead-letter reconciliation. It must show separate
+filtered-event and true-failure counters, grouped ClickHouse batching, no
+unaccounted accepted rows, and a clean `process_exit` before the 45-second stop
+deadline. A timeout, SIGKILL, non-zero unexplained gap, or missing final
+accounting is a failure.
 
-Its exact evidence matrix covers one raw row and the expected typed rows for
-every normalized `FeedEvent` projection, including raw-only
-`SymbolsSnapshot`/`SymbolsDiff`, and verifies shared `event_id` joins.
-It also covers replay checkpoint advancement/resume, malformed replay
-dead-lettering, transient retry, permanent failure/dead-letter behavior,
-shutdown draining, queue overflow/drop statistics, and no-unaccounted-event
-reconciliation. Durable replay dead-lettering advances the replay checkpoint;
-live failures are accounted as dead letters without journal checkpoints.
+## Phased roadmap
 
-This mock command is not a real ClickHouse smoke test. Production acceptance
-still requires running the feed against the authorized ClickHouse endpoint and
-executing the raw/typed count, `event_id` join, checkpoint, dead-letter, and
-reconciliation queries in [`FEED_RUNTIME.md`](FEED_RUNTIME.md).
+### Phase 1 — Staging deployment
 
-### Operations
+**Goal:** run the corrected system outside the development shell.
 
-- Add production metrics export and alerting for stale data, reconnects, subscription rejects, queue saturation, journal drops, and ClickHouse failures.
-- Define readiness/health behavior for the deployed service.
-- Define journal and ClickHouse retention, partition TTL, and schema migration policies.
+- Build and install the feed binary.
+- Apply the systemd service and environment configuration.
+- Configure the staging ClickHouse database and journal directory.
+- Verify service-user ownership, filesystem permissions, and schema bootstrap.
+- Confirm `/readyz`, `/metrics`, TCP feed delivery, structured logs, and ClickHouse writes.
 
-### Outside the current scope
+**Decision:** choose systemd host deployment or container/Kubernetes deployment first.
 
-This repository does not currently include a private OMS, signing, account state, strategy process, or live order execution. Those components must remain separate from the public feed if added later. No live order submission is enabled by this implementation.
+### Phase 2 — Long-duration reliability
+
+**Goal:** prove deployment-scale operation.
+
+- Run a several-hour or overnight soak.
+- Observe multiple metadata refresh cycles.
+- Force WebSocket interruption and verify Global/Market reconnects.
+- Verify complete desired-set replay after reconnect.
+- Monitor memory, CPU, queue depth, event lag, journal growth, and ClickHouse growth.
+- Treat expected out-of-universe filtering as observable
+  `hip3_feed_filtered_events_total`; treat true unknown-symbol failures,
+  rejects, duplicate subscriptions, journal drops, and ClickHouse failures as
+  acceptance failures.
+
+**Decision:** define the staging acceptance duration: 4, 12, or 24 hours.
+
+### Phase 3 — Observability and operations
+
+**Goal:** make production failures visible and recoverable.
+
+- Connect Prometheus to `/metrics`.
+- Add alerts for readiness loss, stale metadata, reconnect loops, rejects, unknown markets, journal drops, queue saturation, dead letters, ClickHouse failures, and disk pressure.
+- Define journal retention and ClickHouse partition/TTL policies.
+- Define backup/restore and rollback procedures.
+- Run a service rollback drill.
+
+**Decision:** choose the metrics, logs, and alerting destination.
+
+### Phase 4 — Production feed rollout
+
+**Goal:** operate the public feed in production.
+
+- Provision the production ClickHouse database.
+- Apply production secrets and service configuration.
+- Deploy the feed service.
+- Run a controlled production soak.
+- Establish the on-call runbook and consumer reconnect expectations.
+
+The feed remains credential-free and does not submit orders.
+
+### Phase 5 — Private OMS
+
+**Goal:** add private trading connectivity without coupling it to the public feed.
+
+- Keep OMS as a separate process.
+- Add private WebSocket sessions, signing, nonce management, account/order state, rate limits, and audit journaling.
+- Add the OMS TCP protocol and HTTP exchange fallback.
+- Start with dry-run-only integration.
+
+Architecture lock: the public feed never receives agent keys; the OMS is the sole private egress.
+
+### Phase 6 — Strategy process
+
+**Goal:** consume normalized events and produce safe decisions.
+
+- Add a reconnecting feed client.
+- Maintain local top-of-book state.
+- Configure the HYPE/HIP-3 instrument universe.
+- Add event-driven strategy iteration, risk limits, dry-run order intents, and latency metrics.
+- Replay decisions against journaled data.
+
+**Decision:** use a Rust-only strategy process or a Rust engine with Python research tooling.
+
+### Phase 7 — Controlled execution
+
+**Goal:** enable execution only after dry-run evidence is stable.
+
+- Use a testnet or isolated account.
+- Test placement, cancellation, replacement, partial fills, restart reconciliation, and OMS audit records.
+- Enforce kill switches, exposure limits, notional limits, and explicit live-order approval.
+
+No automated live trading is enabled before this phase is separately approved.
+
+### Phase 8 — Historical analytics
+
+Optional follow-up after the live path is stable:
+
+- Journal replay tooling.
+- Parquet export.
+- Historical books/trades datasets.
+- Feature generation and backtesting.
+- Data-quality reports and ClickHouse retention optimization.
 
 ## Runtime entry points
 
 - Runtime configuration: [`FEED_RUNTIME.md`](FEED_RUNTIME.md)
+- Observability contract: [`OBSERVABILITY.md`](OBSERVABILITY.md)
+- Reliability harness: [`RELIABILITY.md`](RELIABILITY.md)
+- Deployment procedure: [`PRODUCTION_DEPLOYMENT.md`](PRODUCTION_DEPLOYMENT.md)
 - Feed environment example: [`../deploy/hip3-feed.env.example`](../deploy/hip3-feed.env.example)
-- Feed service placeholder: [`../deploy/hip3-feed.service`](../deploy/hip3-feed.service)
+- Feed service: [`../deploy/hip3-feed.service`](../deploy/hip3-feed.service)
+
+## Explicit non-goals
+
+This repository does not currently include a private OMS, signing, account state, strategy process, or live order execution. Those components must remain separate from the public feed if added later. No live order submission is enabled by this implementation.

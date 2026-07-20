@@ -12,6 +12,11 @@ use std::time::Duration;
 struct Counters {
     decoded_events: AtomicU64,
     normalized_events: AtomicU64,
+    /// Deliberately filtered or ignored wire items (for example, symbols
+    /// outside the configured registry).
+    filtered_events: AtomicU64,
+    /// Genuine unknown-symbol failures, when a caller can distinguish them
+    /// from expected filtering.
     unknown_symbols: AtomicU64,
     malformed_payloads: AtomicU64,
     subscription_acks: AtomicU64,
@@ -38,6 +43,9 @@ pub struct FeedMetrics {
 pub struct MetricsSnapshot {
     pub decoded_events: u64,
     pub normalized_events: u64,
+    /// Deliberately filtered or ignored wire items.
+    pub filtered_events: u64,
+    /// Genuine unknown-symbol failures, when distinguishable from filtering.
     pub unknown_symbols: u64,
     pub malformed_payloads: u64,
     pub subscription_acks: u64,
@@ -67,7 +75,8 @@ impl MetricsSnapshot {
         const METRICS: &[(&str, &str)] = &[
             ("decoded_events_total", "Decoded websocket frames"),
             ("normalized_events_total", "Normalized feed events"),
-            ("unknown_symbols_total", "Events for unknown symbols"),
+            ("filtered_events_total", "Expected filtered or ignored events"),
+            ("unknown_symbols_total", "Genuine unresolved symbol failures"),
             ("malformed_payloads_total", "Malformed websocket payloads"),
             ("subscription_acks_total", "Subscription acknowledgements"),
             ("subscription_rejects_total", "Rejected subscriptions"),
@@ -84,6 +93,7 @@ impl MetricsSnapshot {
         let values = [
             self.decoded_events,
             self.normalized_events,
+            self.filtered_events,
             self.unknown_symbols,
             self.malformed_payloads,
             self.subscription_acks,
@@ -125,6 +135,7 @@ impl FeedMetrics {
         MetricsSnapshot {
             decoded_events: load(&self.counters.decoded_events),
             normalized_events: load(&self.counters.normalized_events),
+            filtered_events: load(&self.counters.filtered_events),
             unknown_symbols: load(&self.counters.unknown_symbols),
             malformed_payloads: load(&self.counters.malformed_payloads),
             subscription_acks: load(&self.counters.subscription_acks),
@@ -148,6 +159,9 @@ impl FeedMetrics {
     pub fn record_normalized_event(&self) { increment(&self.counters.normalized_events); }
     pub fn record_normalized(&self) { self.record_normalized_event(); }
     pub fn inc_normalized_events(&self) { self.record_normalized_event(); }
+    pub fn record_filtered_event(&self) { increment(&self.counters.filtered_events); }
+    pub fn record_filtered_events(&self, count: u64) { self.counters.filtered_events.fetch_add(count, Ordering::Relaxed); }
+    pub fn inc_filtered_events(&self) { self.record_filtered_event(); }
 
     pub fn record_unknown_symbol(&self) { increment(&self.counters.unknown_symbols); }
     pub fn record_unknown_symbols(&self, count: u64) { self.counters.unknown_symbols.fetch_add(count, Ordering::Relaxed); }
@@ -229,5 +243,15 @@ mod tests {
         assert!(rendered.contains("hip3_feed_subscription_pending 2"));
         assert!(rendered.contains("hip3_feed_reconnects_total 1"));
         assert!(!rendered.contains("wss://"));
+    }
+
+    #[test]
+    fn filtered_events_are_separate_from_unknown_symbols() {
+        let metrics = FeedMetrics::new();
+        metrics.record_filtered_event();
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.filtered_events, 1);
+        assert_eq!(snapshot.unknown_symbols, 0);
+        assert!(metrics.render_prometheus().contains("hip3_feed_filtered_events_total 1"));
     }
 }

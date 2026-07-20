@@ -5,7 +5,7 @@
 //! records transport control events, normalizes data against the runtime's
 //! current registry, and applies each resulting event in order.
 
-use crate::{normalize_frame, FeedMetrics, FeedRuntime, NormalizeError, Normalized};
+use crate::{normalize_frame, FeedMetrics, FeedRuntime, IgnoredUnknown, NormalizeError, Normalized};
 use hip3_feed_ws::{DecodeError, LiveWebSocketError, LiveWebSocketEvent, LiveWebSocketRunner};
 use hip3_types::{FeedEvent, Heartbeat, SubscriptionAckStatus, SubscriptionStatus, WsConnectionStatus, WsStatus};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,7 +67,7 @@ pub struct IngestStep {
     pub decoded: bool,
     /// Number of normalized [`FeedEvent`] values applied to the runtime.
     pub normalized_events: usize,
-    /// Number of unknown or otherwise ignored normalized items.
+    /// Number of deliberately filtered or ignored normalized items.
     pub ignored_events: usize,
     /// Number of ping, pong, and close control events recorded.
     pub control_events: usize,
@@ -182,8 +182,8 @@ impl FeedIngestLoop {
                 let mut result = IngestStep { received: true, decoded: true, ..IngestStep::default() };
                 for item in items {
                     match item {
-                        Normalized::Ignored(_) => {
-                            self.metrics.record_unknown_symbol();
+                        Normalized::Ignored(ignored) => {
+                            record_ignored_metrics(&self.metrics, &ignored);
                             result.ignored_events = result.ignored_events.saturating_add(1);
                         }
                         Normalized::Event(event) => {
@@ -257,8 +257,46 @@ fn record_subscription_metrics(metrics: &FeedMetrics, event: &FeedEvent) {
     }
 }
 
+fn record_ignored_metrics(metrics: &FeedMetrics, _ignored: &IgnoredUnknown) {
+    // `IgnoredUnknown` is deliberate filtering data (not a normalization
+    // failure); preserve the distinction in health and Prometheus metrics.
+    metrics.record_filtered_event();
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis().min(u64::MAX as u128) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::record_ignored_metrics;
+    use crate::{normalize_frame, FeedMetrics, Normalized};
+    use hip3_feed_ws::{AllMidsPayload, DecodedFrame, DecodedPayload};
+    use hip3_types::SymbolRegistry;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn ignored_global_symbol_is_filtered_not_unknown() {
+        let metrics = FeedMetrics::new();
+        let mut mids = BTreeMap::new();
+        mids.insert("outside-configured-universe".to_owned(), "1.0".to_owned());
+        let frame = DecodedFrame {
+            channel: "allMids".to_owned(),
+            data: DecodedPayload::AllMids(AllMidsPayload { mids, time: None, dex: None }),
+        };
+        let registry = SymbolRegistry::new(Vec::new()).expect("empty test registry is valid");
+        let items = normalize_frame(frame, &registry, 123).expect("global frame should normalize");
+        assert!(matches!(&items[..], [Normalized::Ignored(_)]));
+
+        let Some(Normalized::Ignored(ignored)) = items.into_iter().next() else {
+            panic!("expected ignored global symbol");
+        };
+        record_ignored_metrics(&metrics, &ignored);
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.filtered_events, 1);
+        assert_eq!(snapshot.unknown_symbols, 0);
+    }
 }
