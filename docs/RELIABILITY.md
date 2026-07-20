@@ -43,10 +43,42 @@ must not send MessagePack requests there. The harness polls the loopback HTTP
 observability listener (`HL_HEALTH_HOST`/`HL_HEALTH_PORT`) with `/metrics` and
 `/readyz`. Prometheus counters are mapped into the historical nine-column
 `stats.tsv` shape: normalized events, fanout drops, malformed payloads, journal
-writes, and journal queue drops remain directly observable; read-only polling
-uses zero for client subscriptions and persistence failures because those
-counters are not exposed by this endpoint. The poller honors
-`RELIABILITY_STATS_INTERVAL_SECS` between requests.
+writes, and journal queue drops remain directly observable. The poller's
+`subscriptions=0` is intentional because it does not create a client
+subscription; `persistence_failed=0` is a compatibility placeholder because
+`/metrics` does not expose sink failure counters. Neither value is evidence
+that every client or persistence sink had zero failures. Use stderr shutdown
+statistics, `ClickHouseStats`, and the raw/typed/checkpoint/dead-letter queries
+below for that evidence. The poller honors `RELIABILITY_STATS_INTERVAL_SECS`
+between requests.
+
+## Evidence classes and proof boundaries
+
+Keep these results separate in the acceptance record:
+
+1. **Deterministic mock acceptance** is the local
+   `hip3-clickhouse` writer integration suite. It proves request formation,
+   projection/event-ID joins, retry and dead-letter accounting, checkpoint
+   ordering, queue-overflow accounting, and graceful draining against the
+   loopback mock. It does not prove Hyperliquid reachability, TLS/DNS,
+   ClickHouse server/engine behavior, disk capacity, configured TTLs, or
+   production-duration stability.
+2. **Live external smoke** proves only the selected public network and the
+   exact enabled process configuration for the recorded run. It requires
+   metadata, subscription, reconnect (when requested), readiness, and sink
+   evidence described below. A run with a disabled journal or ClickHouse sink
+   is not persistence proof.
+3. **Staging proof** is required for deployment-specific claims: real
+   ClickHouse queries and effective TTL definitions, journal filesystem
+   retention/cleanup, disk alerts, queue/dead-letter pressure handling, and
+   a controlled network interruption. A deterministic pass or short startup
+   smoke MUST NOT be relabeled as staging or production soak evidence.
+
+The repository does not claim that a production deployment or soak has been
+performed. Record the run ID, binary/configuration identity, UTC start/end,
+network, enabled sinks, evidence paths, and every intentional fault injection;
+leave deployment and soak fields explicitly “not run” until those observations
+exist.
 
 ## Prerequisites and authorization
 
@@ -220,12 +252,34 @@ A non-zero journal drop is a failure; do not dismiss it as expected backpressure
 
 When `CLICKHOUSE_HOST` is set, startup and replay must succeed. The final
 `ClickHouse persistence stopped (written=... failed=... dropped=...)` line must
-show zero failed and dropped rows, and the `stats.tsv` persistence columns must
-show zero `persistence_dropped` and `persistence_failed`. For database-level
+show zero failed and dropped rows. `stats.tsv` can prove observed writes and
+queue drops, but its `persistence_failed` field is always a compatibility
+placeholder (`0`) because `/metrics` does not expose sink failures; it MUST
+NOT be used to clear a ClickHouse failure alert. For database-level
 reconciliation, use the raw/typed `event_id` and checkpoint/dead-letter queries
 in [FEED_RUNTIME.md](FEED_RUNTIME.md). Any event absent from its expected raw or
 typed row and absent from durable checkpoint/dead-letter accounting fails the
 persistence acceptance.
+
+### Retention and pressure evidence
+
+The checked-in schema's effective event TTL expectations are `feed_events` 180
+days; `mids`, `asset_contexts`, and `trades` 365 days; `book_snapshots` 90
+days; and `subscription_events`/`feed_status` 180 days. `instruments`,
+`journal_checkpoints`, and `journal_dead_letters` have no application TTL, and
+the local UTC-day journal has no automatic deletion. A staging acceptance MUST
+capture `SHOW CREATE TABLE` (or equivalent `system.tables` evidence) for every
+table, the journal oldest-day/bytes, dead-letter count and oldest failure, and
+the cleanup/replay-horizon decision. Existing tables are not retrofitted by
+`CREATE TABLE IF NOT EXISTS`.
+
+Alert evidence MUST use the signals the process actually emits: any non-zero
+journal or ClickHouse drop/failure, or any new untriaged dead-letter row, is a
+page-level persistence incident. If a sidecar exports queue depth, warn at
+70% of capacity for 5 minutes and page at 85% for 2 minutes; the current
+`/metrics` endpoint does not export queue depth, so a zero `/metrics` series
+cannot clear a queue-pressure alert. Monitor journal and ClickHouse disks with
+70% warning, 85% page, and immediate page for write errors or under 10% free.
 
 If either sink is intentionally disabled, record that fact; disabled sinks are
 not evidence of persistence durability.
@@ -239,9 +293,11 @@ A baseline run passes only when all of the following hold:
   HTTP readiness;
 - both initial subscription slots cover the reported complete desired set;
 - successful `stats.tsv` samples show active symbols and advancing events;
-- `dropped_events`, `decode_errors`, persistence drops/failures, unknown-symbol
+- `dropped_events`, `decode_errors`, persistence drops, unknown-symbol
   diagnostics, stale refreshes, duplicate indicators, and rejects are zero
   (unless an isolated rejection test explicitly sets a documented allowance);
+  sink failures must be zero in captured stderr shutdown/replay evidence, not
+  inferred from the `stats.tsv` `persistence_failed` placeholder;
 - the process survives the requested duration and exits through SIGINT cleanup;
 - enabled journal/ClickHouse sinks show no failure or drop accounting.
 

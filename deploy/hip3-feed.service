@@ -25,7 +25,16 @@ TimeoutStopSec=45s
 LimitNOFILE=65536
 LimitNPROC=512
 TasksMax=512
+LimitCORE=0
 UMask=0027
+
+# The process does not need to inspect other processes or host kernel state.
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelLogs=true
+ProtectClock=true
 
 # StateDirectory is created by systemd before ExecStart as hip3:hip3. The
 # journal writer creates /var/lib/hip3-feed/journal/<UTC-day> as needed.

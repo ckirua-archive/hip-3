@@ -1,9 +1,9 @@
 use hip3_clickhouse::{ClickHouseConfig, ClickHouseConfigError, ClickHouseError, ClickHouseWriter};
-use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter, StreamId};
+use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter, QueueStats, StreamId};
 use hip3_feed::{
     normalize_frame, ClientError, EventTimestamps, FanoutError, FeedConfig, FeedEventFanout,
     FeedHealthMonitor, FeedMetrics, FeedRuntime, FeedRuntimeError, HealthObservation,
-    HealthSnapshot, JournalEnqueueResult, JournalSink, MetadataDiscovery, MetadataError,
+    HealthSnapshot, JournalEnqueueResult, JournalSink, MarketTimestamps, MetadataDiscovery, MetadataError,
     NormalizeError, Normalized, ReadinessState, SinkEnqueueOutcome,
 };
 use hip3_feed_ws::{
@@ -108,6 +108,11 @@ impl JournalSink for CompositeSink {
             outcomes.extend(sink.try_enqueue_outcomes(record.clone()));
         }
         outcomes
+    }
+    fn queue_stats(&self) -> Option<QueueStats> {
+        // The local journal is installed before ClickHouse, so preserve its
+        // queue view while still allowing a composite with other sinks.
+        self.0.iter().find_map(|sink| sink.queue_stats())
     }
 }
 
@@ -385,6 +390,7 @@ async fn run() -> Result<(), StartupError> {
         observability_server(health_listener, health_state, health_shutdown_rx).await
     });
 
+    let result = async {
     // Discovery is intentionally performed before binding the serving socket. A
     // process never advertises an empty or partial market universe.
     let discovery = MetadataDiscovery::new(config.info_url.clone())?;
@@ -506,12 +512,6 @@ async fn run() -> Result<(), StartupError> {
     }
 
     runtime.set_journal_sink(None);
-    let _ = health_shutdown_tx.send(());
-    match health_task.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => structured_log("warn", "observability_server_stopped", json!({"error": safe_error(&error)})),
-        Err(error) => structured_log("warn", "observability_task_failed", json!({"error": safe_error(&error)})),
-    }
     if let Some(writer) = journal_writer {
         if let Ok(writer) = Arc::try_unwrap(writer) {
             writer.flush().await.map_err(StartupError::Journal)?;
@@ -535,7 +535,16 @@ async fn run() -> Result<(), StartupError> {
     }
 
     result?;
-    Ok(())
+    Ok::<(), StartupError>(())
+    }.await;
+
+    let _ = health_shutdown_tx.send(());
+    match health_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => structured_log("warn", "observability_server_stopped", json!({"error": safe_error(&error)})),
+        Err(error) => structured_log("warn", "observability_task_failed", json!({"error": safe_error(&error)})),
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1304,7 +1313,7 @@ async fn run_live(
     );
     let mut timestamps = EventTimestamps::default();
     let health_monitor = FeedHealthMonitor::default();
-    publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+    publish_health(&observability, runtime, &fanout, &subscription_state, &timestamps, &health_monitor).await;
     let result = async {
         let mut refresh = tokio::time::interval(config.metadata_refresh);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1332,7 +1341,7 @@ async fn run_live(
                         }
                         SlotEvent::Refresh(report) => {
                             runtime.record_subscription_refresh(report);
-                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                            publish_health(&observability, runtime, &fanout, &subscription_state, &timestamps, &health_monitor).await;
                         }
                         SlotEvent::Reconnected => {
                             runtime.record_reconnect();
@@ -1340,7 +1349,7 @@ async fn run_live(
                             observability.metrics.record_reconnect();
                             observability.readiness.write().await.subscriptions_ready = false;
                             observability.request_health_publication();
-                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                            publish_health(&observability, runtime, &fanout, &subscription_state, &timestamps, &health_monitor).await;
                         }
                     }
                 }
@@ -1373,7 +1382,7 @@ async fn run_live(
                             if market_before != market_after {
                                 let _ = market_tx.send(SlotCommand::Desired(market_after)).await;
                             }
-                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                            publish_health(&observability, runtime, &fanout, &subscription_state, &timestamps, &health_monitor).await;
                         }
                         Err(error) => {
                             {
@@ -1383,7 +1392,7 @@ async fn run_live(
                             }
                             structured_log("warn", "metadata_refresh_failed", json!({"error": safe_error(&error)}));
                             observability.request_health_publication();
-                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                            publish_health(&observability, runtime, &fanout, &subscription_state, &timestamps, &health_monitor).await;
                         }
                     }
                 }
@@ -1394,14 +1403,86 @@ async fn run_live(
 
     let _ = global_tx.send(SlotCommand::Stop).await;
     let _ = market_tx.send(SlotCommand::Stop).await;
+
     let _ = global_task.await;
     let _ = market_task.await;
     result
+}
+fn record_event_timestamp(event: &FeedEvent, timestamps: &mut EventTimestamps) {
+    let received_at_ms = event.received_at_ms();
+    match event {
+        FeedEvent::Mids(value) => {
+            timestamps.record_channel(
+                SubscriptionKey::global(FeedChannel::AllMids { dex: None }),
+                received_at_ms,
+            );
+            // HIP-3 metadata also creates dex-specific allMids subscriptions.
+            timestamps.record_channel(
+                SubscriptionKey::global(FeedChannel::AllMids {
+                    dex: Some(value.market.dex.clone()),
+                }),
+                received_at_ms,
+            );
+        }
+        FeedEvent::AssetCtx(value) => {
+            timestamps.record_channel(
+                SubscriptionKey::market(value.market.clone(), FeedChannel::ActiveAssetCtx),
+                received_at_ms,
+            );
+            // allDexsAssetCtxs carries the same normalized event shape, so
+            // retain a timestamp for its global desired subscription too.
+            timestamps.record_channel(
+                SubscriptionKey::global(FeedChannel::AllDexsAssetCtxs),
+                received_at_ms,
+            );
+        }
+        FeedEvent::L2BookSnapshot(value) => timestamps.record_channel(
+            SubscriptionKey::market(value.market.clone(), FeedChannel::L2Book),
+            received_at_ms,
+        ),
+        FeedEvent::L2BookDiff(value) => timestamps.record_channel(
+            SubscriptionKey::market(value.market.clone(), FeedChannel::L2Book),
+            received_at_ms,
+        ),
+        FeedEvent::Trades(value) => timestamps.record_channel(
+            SubscriptionKey::market(value.market.clone(), FeedChannel::Trades),
+            received_at_ms,
+        ),
+        FeedEvent::SubscriptionStatus(value) => {
+            timestamps.record_channel(value.key.clone(), received_at_ms);
+        }
+        FeedEvent::SymbolsSnapshot { .. }
+        | FeedEvent::SymbolsDiff { .. }
+        | FeedEvent::WsStatus(_)
+        | FeedEvent::Heartbeat(_) => {}
+    }
+    if let Some(market) = event.market() {
+        let exchange_ts_ms = match event {
+            FeedEvent::Mids(value) => value.exchange_ts_ms,
+            FeedEvent::AssetCtx(value) => value.exchange_ts_ms,
+            FeedEvent::L2BookSnapshot(value) => value.exchange_ts_ms,
+            FeedEvent::L2BookDiff(value) => value.exchange_ts_ms,
+            FeedEvent::Trades(value) => value.exchange_ts_ms,
+            FeedEvent::Heartbeat(value) => value.exchange_ts_ms,
+            FeedEvent::SubscriptionStatus(_)
+            | FeedEvent::SymbolsSnapshot { .. }
+            | FeedEvent::SymbolsDiff { .. }
+            | FeedEvent::WsStatus(_) => None,
+        };
+        timestamps.record_market(
+            market.clone(),
+            MarketTimestamps {
+                latest_received_at_ms: event.received_at_ms(),
+                latest_exchange_ts_ms: exchange_ts_ms,
+            },
+        );
+    }
 }
 
 async fn publish_health(
     observability: &ObservabilityState,
     runtime: &FeedRuntime,
+    fanout: &FeedEventFanout,
     subscriptions: &SubscriptionState,
     timestamps: &EventTimestamps,
     monitor: &FeedHealthMonitor,
@@ -1428,6 +1509,8 @@ async fn publish_health(
     );
     observation.timestamps = timestamps.clone();
     observation.reconnect_count = runtime_health.subscriptions.reconnect_count;
+    let metrics = observability.metrics.snapshot();
+    observation.subscription_rejection_count = metrics.subscription_rejects;
     observation.journal = runtime_health
         .journal
         .map(|stats| hip3_feed::JournalHealth {
@@ -1436,7 +1519,13 @@ async fn publish_health(
             dropped: stats.dropped,
         })
         .unwrap_or_default();
-    observation.fanout = hip3_feed::FanoutHealth::default();
+    let fanout_stats = fanout.stats();
+    observation.fanout = hip3_feed::FanoutHealth {
+        // Fanout currently exposes drop counters, while lag is supplied by
+        // the metrics boundary when a caller has a meaningful duration.
+        lag_ms: metrics.fanout_lag_ms,
+        dropped: fanout_stats.dropped,
+    };
     let snapshot = monitor.evaluate(&observation);
     *observability.health.write().await = Some(snapshot);
 }
@@ -1462,8 +1551,11 @@ async fn process_frame(
             continue;
         };
         observability.metrics.record_normalized_event();
+        record_event_timestamp(&event, timestamps);
+        observability
+            .metrics
+            .record_event_age_ms(received_at.saturating_sub(event.received_at_ms()));
         if let FeedEvent::SubscriptionStatus(status) = &event {
-            timestamps.record_channel(status.key.clone(), status.received_at_ms);
             match status.status {
                 SubscriptionAckStatus::Subscribed | SubscriptionAckStatus::Unsubscribed => {
                     observability.metrics.record_subscription_ack();
@@ -1480,16 +1572,23 @@ async fn process_frame(
             );
             observability.health_publication.mark_subscriptions_changed();
         }
-        observability.metrics.record_event_age_ms(0);
         let ingest = runtime.ingest(event.clone())?;
         observability.metrics.record_journal_writes(ingest.persistence.accepted_count());
         observability.metrics.record_journal_queue_drops(ingest.persistence.dropped_count());
-        if let Err(error) = fanout.try_publish(&event) {
-            observability.metrics.record_fanout_drop();
-            return Err(error.into());
+        match fanout.try_publish(&event) {
+            Ok(report) => {
+                let dropped = report.dropped() as u64;
+                if dropped > 0 {
+                    observability.metrics.record_fanout_drops(dropped);
+                }
+            }
+            Err(error) => {
+                observability.metrics.record_fanout_drop();
+                return Err(error.into());
+            }
         }
     }
-    publish_health(observability, runtime, subscriptions, timestamps, monitor).await;
+    publish_health(observability, runtime, fanout, subscriptions, timestamps, monitor).await;
     Ok(())
 }
 

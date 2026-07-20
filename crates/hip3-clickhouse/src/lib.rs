@@ -34,6 +34,7 @@ const EVENT_ID_TABLES: [&str; 7] = [
 ];
 const DEFAULT_BATCH_SIZE: usize = 256;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const CLICKHOUSE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Durable position recorded for a journal stream. Offsets are frame-header
 /// offsets and are only advanced after the corresponding sink batch succeeds.
@@ -273,7 +274,7 @@ pub struct ClickHouseWriter {
 
 impl ClickHouseWriter {
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, ClickHouseError> {
-        let client = Client::new();
+        let client = Client::builder().timeout(CLICKHOUSE_HTTP_TIMEOUT).build()?;
         let schema = include_str!("../schema.sql")
             .replace("`hyperliquid`", &format!("`{}`", config.database));
         for statement in schema
@@ -782,6 +783,7 @@ fn query_request(
 ) -> reqwest::RequestBuilder {
     client
         .post(config.base_url())
+        .timeout(CLICKHOUSE_HTTP_TIMEOUT)
         .query(&[("query", query)])
         .basic_auth(&config.user, Some(&config.password))
         .header(reqwest::header::CONTENT_LENGTH, "0")
@@ -820,6 +822,7 @@ async fn insert_rows(
     );
     let response = client
         .post(config.base_url())
+        .timeout(CLICKHOUSE_HTTP_TIMEOUT)
         .query(&[("query", query)])
         .basic_auth(&config.user, Some(&config.password))
         .body(body)
@@ -1104,6 +1107,7 @@ mod tests {
         let request = super::query_request(&Client::new(), &config, "SELECT 1")
             .build()
             .expect("query request");
+        assert_eq!(request.timeout(), Some(&super::CLICKHOUSE_HTTP_TIMEOUT));
         assert_eq!(request.url().query(), Some("query=SELECT+1"));
         assert_eq!(
             request

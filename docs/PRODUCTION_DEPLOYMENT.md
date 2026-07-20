@@ -128,11 +128,74 @@ sudo systemctl show hip3-feed.service \
   -p User -p Group -p ExecStart -p EnvironmentFiles \
   -p StateDirectory -p RuntimeDirectory -p ReadWritePaths \
   -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst \
-  -p TimeoutStopUSec -p LimitNOFILE
+  -p TimeoutStopUSec -p LimitNOFILE -p LimitCORE -p TasksMax \
+  -p CapabilityBoundingSet -p ProtectProc -p ProcSubset \
+  -p RestrictAddressFamilies
 sudo journalctl -u hip3-feed.service -b --no-pager -n 200
 sudo systemctl reset-failed hip3-feed.service   # only after fixing the cause
 sudo systemctl restart hip3-feed.service
 ```
+
+### Startup and service hardening
+
+The unit is `Type=simple`: systemd considers the service started after the
+binary is spawned; it does not wait for metadata discovery, ClickHouse
+connection/replay, or the feed listener. The process binds the health listener
+first, then performs those startup checks. A successful `systemctl start` is
+therefore not a readiness result. Poll `/readyz` until it returns success, and
+inspect the service journal if it remains unsuccessful. No explicit finite
+`TimeoutStartSec` is set; with `Type=simple`, the manager's default start
+timeout covers process handoff rather than metadata or readiness and is not a
+readiness deadline. An upstream or persistence operation may legitimately take
+longer than a fixed activation deadline. Shutdown is bounded by
+`TimeoutStopSec=45s`: systemd sends `SIGINT` first so journal and persistence
+writers can flush before the stop deadline.
+
+The unit's hardening is deliberately limited to the feed's documented
+filesystem and network behavior:
+
+* `NoNewPrivileges=true`, an empty `CapabilityBoundingSet`, and empty
+  `AmbientCapabilities` prevent privilege gain. `LimitNOFILE=65536`,
+  `LimitNPROC=512`, `TasksMax=512`, and `LimitCORE=0` bound resources; the
+  `0027` umask avoids group/world-writable files.
+* `ProtectSystem=strict` makes the host filesystem read-only except for
+  `/var/lib/hip3-feed` in `ReadWritePaths`. `StateDirectory=hip3-feed` and
+  `RuntimeDirectory=hip3-feed` provide the writable state and runtime paths
+  listed above. The binary, working directory, deployment environment, and
+  optional credential file are read-only inputs. Standard output and error
+  still go to the system journal.
+* `PrivateTmp`, `PrivateDevices`, `ProtectHome`, `ProtectProc=invisible`, and
+  `ProcSubset=pid` hide unrelated temporary files, devices, home directories,
+  and host process/kernel information. Kernel tunables/modules/logs/clock,
+  control groups, and hostname are protected; SUID/SGID transitions,
+  realtime scheduling, namespace creation, personality changes, and writable
+  executable mappings are restricted.
+* `SystemCallArchitectures=native` and
+  `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` retain Unix sockets,
+  IPv4/IPv6 DNS and HTTP/WebSocket connections, and the two configured local
+  listeners while rejecting unrelated address families.
+
+The unit intentionally does not use `PrivateNetwork` or `IPAddressDeny`:
+the process must reach public upstream HTTP/WebSocket endpoints and serve its
+local TCP and health listeners. It also omits `SystemCallFilter` because a
+prematurely narrow syscall allow-list can break the Rust async runtime,
+resolver, or TLS backend across supported hosts. `PrivateUsers` is omitted
+because user namespaces can change the ownership/credential behavior of the
+systemd-managed state and credential paths; the dedicated `hip3` account and
+capability bounding already provide the required privilege boundary. Do not
+remove the allowed address families or writable state path without testing
+the corresponding runtime behavior.
+
+`ProtectProc`, `ProcSubset`, and `%d` credential-directory expansion require a
+systemd version that supports those directives; run `systemd-analyze verify`
+on the target host before enabling the unit.
+
+Required writable paths remain `/var/lib/hip3-feed/journal` for UTC-day
+journal files and `/var/lib/hip3-feed` for replay checkpoints. The managed
+`/run/hip3-feed` directory is available for runtime artifacts even though the
+current binary does not require one. Moving either `HL_JOURNAL_DIR` or a
+future runtime artifact elsewhere requires a unit drop-in/update to
+`ReadWritePaths`, ownership provisioning, and this guide.
 
 Confirm the listeners and the endpoint split:
 

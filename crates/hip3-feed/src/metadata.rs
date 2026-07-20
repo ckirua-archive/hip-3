@@ -1,7 +1,9 @@
 use crate::error::MetadataError;
 use hip3_types::{MetadataSymbol, SymbolRegistry};
 use serde_json::{json, Map, Value};
-use std::{collections::{BTreeMap, BTreeSet}, future::Future, pin::Pin, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+const METADATA_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type BoxInfoFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, MetadataError>> + Send + 'a>>;
 
@@ -49,7 +51,11 @@ impl HyperliquidInfoClient {
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err(MetadataError::InvalidBaseUrl("URL must use HTTP or HTTPS".into()));
         }
-        Ok(Self { base_url: Arc::from(base_url), client: reqwest::Client::new() })
+        let client = reqwest::Client::builder()
+            .timeout(METADATA_HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| MetadataError::Transport(e.to_string()))?;
+        Ok(Self { base_url: Arc::from(base_url), client })
     }
 
     pub fn with_client(base_url: impl Into<String>, client: reqwest::Client) -> Result<Self, MetadataError> {
@@ -64,7 +70,7 @@ impl HyperliquidInfoClient {
 impl InfoTransport for HyperliquidInfoClient {
     fn request<'a>(&'a self, request: InfoRequest) -> BoxInfoFuture<'a> {
         Box::pin(async move {
-            let response = self.client.post(self.base_url.as_ref()).json(&request.params()).send().await
+            let response = self.client.post(self.base_url.as_ref()).timeout(METADATA_HTTP_TIMEOUT).json(&request.params()).send().await
                 .map_err(|e| MetadataError::Transport(e.to_string()))?;
             let status = response.status();
             let body = response.text().await.map_err(|e| MetadataError::Transport(e.to_string()))?;

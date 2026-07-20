@@ -44,6 +44,46 @@ and bounded; dropped or failed rows are reported during shutdown.
 
 The `HIP3_*` and legacy `HL_*` aliases accepted by `FeedConfig` remain available for deployment compatibility. The feed has no private credentials and must not submit OMS orders.
 
+## Operational retention, pressure, and disk policy
+
+The current ClickHouse schema is the source of the following event-retention
+expectations:
+
+| Tables | Effective TTL from `received_at_ms` |
+|---|---:|
+| `feed_events` | 180 days |
+| `mids`, `asset_contexts`, `trades` | 365 days |
+| `book_snapshots` | 90 days |
+| `subscription_events`, `feed_status` | 180 days |
+
+`instruments`, `journal_checkpoints`, and `journal_dead_letters` have no
+application TTL. Checkpoints use `ReplacingMergeTree(updated_at_ms)` and are
+normally one current row per stream. Retain checkpoint rows at least as long as
+any journal day they govern and through the recorded replay horizon; do not add
+a checkpoint TTL without a coordinated journal-pruning and replay plan. Dead
+letters are append-only and require an operator retention/triage policy. The
+local journal writes one file per stream beneath a UTC-day directory and does
+not delete old days. Before staging/production, record the replay horizon,
+retain journal days through that horizon, and retain dead letters until their
+events are reconciled or an incident-retention decision is recorded. Never
+remove a journal day merely because the corresponding event table has expired.
+
+TTL merges are asynchronous. `CREATE TABLE IF NOT EXISTS` does not alter an
+existing table, so a staging proof MUST capture `SHOW CREATE TABLE` (or
+`system.tables.create_table_query`) for all event tables and confirm the
+effective TTLs. Include the database volume, journal filesystem usage, oldest
+journal day, dead-letter count/oldest failure, and last cleanup/reconciliation
+timestamp in the acceptance record. Warn at 70% disk usage, page at 85%, and
+page immediately on a write error or less than 10% free space.
+
+The default journal and ClickHouse queue capacities are each `16384`. Queue
+depth is not exported by `/metrics`; until a sidecar exposes it, alert on any
+non-zero journal/ClickHouse drop or failure and on each new untriaged
+dead-letter row. If queue depth is separately exported, warn at 70% of
+capacity for 5 minutes and page at 85% for 2 minutes. A missing queue series
+or a zero synthesized failure field is not evidence of healthy headroom.
+
+
 ## Local deterministic validation
 
 The acceptance binary is isolated from the feed and from external services. It
@@ -86,7 +126,10 @@ all normalized event variants, including raw-only `SymbolsSnapshot` and
 advancement and resume; malformed-frame dead letters; transient retries and
 permanent-failure dead letters; shutdown draining; bounded-queue drops; and
 zero unaccounted events. A passing mock test proves writer behavior and
-accounting, not network reachability or ClickHouse engine behavior.
+accounting only. It does not prove Hyperliquid reachability, TLS/DNS,
+ClickHouse engine behavior, effective table TTLs, disk headroom, alert
+delivery, or production/staging duration. Those claims require the external
+and staging evidence described below.
 
 ### Deterministic acceptance evidence matrix
 
@@ -282,6 +325,33 @@ expected raw/typed result and absent from durable replay checkpoint or
 dead-letter accounting is a failed acceptance. In the isolated overflow
 scenario, explicit queue-drop statistics are the required additional
 accounting; a production smoke run must investigate any nonzero queue drop.
+
+For staging retention proof, capture the effective definitions (not only the
+checked-in schema file):
+
+```sql
+SELECT name, engine, create_table_query
+FROM system.tables
+WHERE database = 'hyperliquid'
+  AND name IN (
+    'feed_events', 'mids', 'asset_contexts', 'trades', 'book_snapshots',
+    'subscription_events', 'feed_status', 'instruments',
+    'journal_checkpoints', 'journal_dead_letters'
+  )
+ORDER BY name;
+```
+
+The record must show the expected TTL expressions, journal filesystem usage
+and oldest UTC-day directory, ClickHouse disk usage, and dead-letter count and
+oldest `failed_at_ms`. Alert at 70%/85% disk as described above; alert on any
+new untriaged dead letter or non-zero drop/failure. These checks are not
+represented by the current `/metrics` series, so a zero or absent series must
+not be used as a false-zero clearance.
+
+The external command above is a live network/endpoint smoke, not a production
+deployment or soak result. Mark staging retention, disk, alert-delivery, and
+duration evidence separately, and leave them unperformed rather than inferring
+them from deterministic tests.
 
 ## Runtime safety
 
