@@ -33,14 +33,27 @@ Load configuration from the process environment with `FeedConfig::from_env()`.
 | `CLICKHOUSE_PASSWORD` | empty | ClickHouse HTTP password |
 | `CLICKHOUSE_DATABASE` | `hyperliquid` | Target database |
 | `CLICKHOUSE_QUEUE_CAPACITY` | `16384` | Bounded event queue |
-| `CLICKHOUSE_BATCH_SIZE` | `256` | JSONEachRow batch size |
+| `CLICKHOUSE_BATCH_SIZE` | `256` | Maximum queued events per flush |
 | `CLICKHOUSE_FLUSH_INTERVAL_MS` | `250` | Maximum batch wait |
 
 When enabled, startup creates `feed_events` and the other persistence tables in
-the configured `CLICKHOUSE_DATABASE` if needed. Events are written as
-append-only JSONEachRow rows with queryable source, market, and timestamp
-columns plus the exact normalized event payload. The writer is asynchronous
-and bounded; dropped or failed rows are reported during shutdown.
+the configured `CLICKHOUSE_DATABASE` if needed. Each accepted event contributes
+one raw row plus zero or more typed projection rows. The writer drains events
+in bounded groups and groups rows by destination table before issuing
+JSONEachRow inserts; `CLICKHOUSE_BATCH_SIZE` limits events per group and
+`CLICKHOUSE_FLUSH_INTERVAL_MS` bounds wait time for a partial group. Rows are
+counted individually in `ClickHouseStats`, while one event can produce multiple
+rows. Grouping does not weaken event identity: every typed row repeats the
+source event's exact non-empty `event_id`.
+
+The queue is bounded and enqueue is non-blocking. Overflow is visible as
+`dropped` accounting; insert failures are retried and then represented by
+`failed` and durable dead-letter accounting. On shutdown, intake closes and the
+writer drains accepted queued events with a bounded internal drain timeout
+(10s). If that timeout expires, every queued row left behind is explicitly
+added to `dropped` and a warning is emitted; it is never silently treated as
+written. A clean deployment therefore requires no timeout drops, while any
+bounded drop must remain visible and reconciled.
 
 The `HIP3_*` and legacy `HL_*` aliases accepted by `FeedConfig` remain available for deployment compatibility. The feed has no private credentials and must not submit OMS orders.
 
@@ -218,9 +231,12 @@ cargo run -p hip3-feed --bin hip3-feed
 
 The external proof requires observing a connected feed, successful metadata
 refresh, subscription acknowledgements for every discovered key, and a
-non-stale health report while the process is running. Treat reconnects,
-subscription rejects, journal drops, unknown-market counts, and ClickHouse
-failures as failures to investigate rather than expected output.
+non-stale health report while the process is running. Global channels can
+legitimately contain symbols outside the configured registry: those items are
+expected filtering and must be reported as
+`hip3_feed_filtered_events_total`, not as unknown-symbol failures. Treat any
+non-zero `hip3_feed_unknown_symbols_total`, malformed payloads, subscription
+rejects, journal drops, or ClickHouse failures as failures to investigate.
 
 After events have arrived, run the following against the configured database.
 These are real-ClickHouse smoke queries; they are deliberately separate from
@@ -326,6 +342,17 @@ dead-letter accounting is a failed acceptance. In the isolated overflow
 scenario, explicit queue-drop statistics are the required additional
 accounting; a production smoke run must investigate any nonzero queue drop.
 
+The live writer flushes bounded groups, grouping raw and projection rows by
+destination table into JSONEachRow requests. A successful request accounts its
+rows in `written`; an exhausted retry accounts the event in `failed` and, when
+possible, `dead_lettered`. A shutdown acceptance record MUST include the final
+`ClickHouseStats`, journal statistics, and raw/typed reconciliation. Every
+accepted row must be written or explicitly accounted before the process exits.
+The systemd service allows `TimeoutStopSec=45s`; a clean `process_exit` before
+that deadline is required. A timeout, SIGKILL, or unexplained reconciliation gap
+fails persistence acceptance.
+
+
 For staging retention proof, capture the effective definitions (not only the
 checked-in schema file):
 
@@ -357,5 +384,10 @@ them from deterministic tests.
 
 - Keep `hl-oms` and `hip3-feed` as separate processes.
 - Use `HL_FEED_LIVE=true` only in the deployed feed service; fixture and local runs stay dry by default.
-- Treat journal drops, reconnects, stale-event health, and unknown-market counts as operational failures requiring inspection.
-- The journal is bounded and non-blocking; ClickHouse persistence is bounded too, and every failed or dropped batch must remain visible in its metrics or durable replay/dead-letter accounting.
+- Treat `hip3_feed_filtered_events_total` as expected out-of-universe
+  filtering. Treat `hip3_feed_unknown_symbols_total`, malformed payloads,
+  journal drops, and ClickHouse failures as operational failures requiring
+  inspection.
+- The journal is bounded and non-blocking; ClickHouse persistence is bounded
+  too, and every failed or dropped batch must remain visible in its metrics or
+  durable replay/dead-letter accounting.

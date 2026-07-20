@@ -20,14 +20,15 @@ performs these checks:
 - polls the read-only HTTP observability endpoints and records the historical
   `stats.tsv` symbol, event, decode, fanout, and persistence counters without
   creating a feed subscription;
-- counts subscription reject/failure, unknown-symbol, duplicate-subscription,
-  stale-metadata, reconnect, journal, and ClickHouse failure indicators in the
-  captured stderr log;
+- counts subscription reject/failure, filtered-event, true unknown-symbol,
+  duplicate-subscription, stale-metadata, reconnect, journal, and ClickHouse
+  failure indicators in the captured stderr log;
 - verifies that the first Global and Market initial batches add up to the
   complete desired subscription count. If a reconnect occurs, it verifies that
   each post-reconnect batch is at least as large as the original desired set;
-- stops the process group with SIGINT first, allowing the feed to flush its
-  journal and ClickHouse queues, and retains all evidence under the run directory.
+- stops the process group with SIGINT first and requires the feed to complete its
+  bounded journal/ClickHouse drain before `TimeoutStopSec=45s`; it retains all
+  shutdown and reconciliation evidence under the run directory.
 
 Startup readiness accepts both the legacy human-readable stderr markers and the
 feed's structured JSON records: `discovered N active/known symbols` or an
@@ -43,16 +44,28 @@ must not send MessagePack requests there. The harness polls the loopback HTTP
 observability listener (`HL_HEALTH_HOST`/`HL_HEALTH_PORT`) with `/metrics` and
 `/readyz`. Prometheus counters are mapped into the historical nine-column
 `stats.tsv` shape: normalized events, fanout drops, malformed payloads, journal
-writes, and journal queue drops remain directly observable. The poller's
-`subscriptions=0` is intentional because it does not create a client
-subscription; `persistence_failed=0` is a compatibility placeholder because
-`/metrics` does not expose sink failure counters. Neither value is evidence
-that every client or persistence sink had zero failures. Use stderr shutdown
-statistics, `ClickHouseStats`, and the raw/typed/checkpoint/dead-letter queries
-below for that evidence. The poller honors `RELIABILITY_STATS_INTERVAL_SECS`
-between requests.
+writes, and journal queue drops remain directly observable. The current
+`/metrics` surface also exposes `hip3_feed_filtered_events_total` for expected
+out-of-universe filtering and `hip3_feed_unknown_symbols_total` for true
+identity failures; preserve both values in the run evidence even though the
+legacy `stats.tsv` shape has no dedicated columns.
+
+The poller's `subscriptions=0` is intentional because it does not create a
+client subscription; `persistence_failed=0` is a compatibility placeholder
+because `/metrics` does not expose sink failure counters. Neither value is
+evidence that every client or persistence sink had zero failures. Use stderr
+shutdown statistics, `ClickHouseStats`, and the raw/typed/checkpoint/dead-letter
+queries below for that evidence. The poller honors
+`RELIABILITY_STATS_INTERVAL_SECS` between requests.
 
 ## Evidence classes and proof boundaries
+Expected out-of-universe symbols are normal for global channels and are
+accounted by `hip3_feed_filtered_events_total`. They MUST be reported separately
+and MUST NOT fail a run. `hip3_feed_unknown_symbols_total` is reserved for
+genuine unknown-symbol/identity failures; any non-zero value remains a failure
+signal. Malformed payloads remain failures. A high filtered count alone is not
+evidence of a bad registry or data loss.
+
 
 Keep these results separate in the acceptance record:
 
@@ -223,8 +236,8 @@ production endpoint. Expected evidence is:
 3. the feed retries that key with bounded attempts;
 4. after recovery, the key is acknowledged, or the configured retry budget is
    explicitly exhausted and the run is marked failed for investigation; and
-5. no duplicate-subscription, unknown-symbol, journal-drop, or ClickHouse-failure
-   indicator appears.
+5. no duplicate-subscription, true unknown-symbol, journal-drop, or
+   ClickHouse-failure indicator appears.
 
 Set `RELIABILITY_MAX_REJECTS=1` only for this deliberate test and record the
 proxy transcript. Normal production smoke must use the default zero.
@@ -245,21 +258,29 @@ without a corresponding unsubscribe, is a leak and fails acceptance.
 
 ## Journal and ClickHouse indicators
 
-When `HL_JOURNAL_DIR` is set, startup must report local journaling enabled and the
-run must have no journal enqueue failure, queue overflow, or drop diagnostic. On
-graceful shutdown, verify that the journal writer flushes before the process exits.
-A non-zero journal drop is a failure; do not dismiss it as expected backpressure.
+When `HL_JOURNAL_DIR` is set, startup must report local journaling enabled and
+the run must have no journal enqueue failure, queue overflow, or drop diagnostic.
+On graceful shutdown, verify that the journal writer flushes before the process
+exits. A non-zero journal drop is a failure; do not dismiss it as expected
+backpressure.
 
-When `CLICKHOUSE_HOST` is set, startup and replay must succeed. The final
+When `CLICKHOUSE_HOST` is set, startup and replay must succeed. The writer sends
+bounded grouped JSONEachRow requests by destination table. The final
 `ClickHouse persistence stopped (written=... failed=... dropped=...)` line must
-show zero failed and dropped rows. `stats.tsv` can prove observed writes and
-queue drops, but its `persistence_failed` field is always a compatibility
-placeholder (`0`) because `/metrics` does not expose sink failures; it MUST
-NOT be used to clear a ClickHouse failure alert. For database-level
-reconciliation, use the raw/typed `event_id` and checkpoint/dead-letter queries
-in [FEED_RUNTIME.md](FEED_RUNTIME.md). Any event absent from its expected raw or
-typed row and absent from durable checkpoint/dead-letter accounting fails the
-persistence acceptance.
+show zero failed and dropped rows for a clean deployment. The writer has a
+bounded 10-second shutdown drain; if it expires, queued rows are explicitly
+added to `dropped` and warned, never silently counted as written. `stats.tsv`
+can prove observed writes and queue drops, but its `persistence_failed` field is
+always a compatibility placeholder (`0`) because `/metrics` does not expose
+sink failures; it MUST NOT be used to clear a ClickHouse failure alert.
+
+The service must emit `process_exit` and exit cleanly before the systemd
+`TimeoutStopSec=45s` deadline. A timeout, SIGKILL, missing final statistics, or
+non-zero unexplained reconciliation gap fails acceptance. Use the raw/typed
+`event_id` and checkpoint/dead-letter queries in [FEED_RUNTIME.md](FEED_RUNTIME.md)
+for database-level reconciliation. Any event absent from its expected raw/typed
+row and absent from durable checkpoint/dead-letter accounting fails persistence
+acceptance.
 
 ### Retention and pressure evidence
 
@@ -293,13 +314,18 @@ A baseline run passes only when all of the following hold:
   HTTP readiness;
 - both initial subscription slots cover the reported complete desired set;
 - successful `stats.tsv` samples show active symbols and advancing events;
-- `dropped_events`, `decode_errors`, persistence drops, unknown-symbol
+- `dropped_events`, `decode_errors`, persistence drops, true unknown-symbol
   diagnostics, stale refreshes, duplicate indicators, and rejects are zero
   (unless an isolated rejection test explicitly sets a documented allowance);
-  sink failures must be zero in captured stderr shutdown/replay evidence, not
+  `hip3_feed_filtered_events_total` is recorded separately and does not fail
+  the run;
+- sink failures must be zero in captured stderr shutdown/replay evidence, not
   inferred from the `stats.tsv` `persistence_failed` placeholder;
-- the process survives the requested duration and exits through SIGINT cleanup;
-- enabled journal/ClickHouse sinks show no failure or drop accounting.
+- the process survives the requested duration, receives SIGINT, emits final
+  journal/ClickHouse accounting and `process_exit`, and exits before
+  `TimeoutStopSec=45s`;
+- enabled journal/ClickHouse sinks show no failure, timeout drop, or unexplained
+  reconciliation gap.
 
 A reconnect run additionally requires close/disconnect and retry/backoff evidence,
 then complete desired-set replay on every affected slot. A missing reconnect when

@@ -35,6 +35,7 @@ const EVENT_ID_TABLES: [&str; 7] = [
 const DEFAULT_BATCH_SIZE: usize = 256;
 const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const CLICKHOUSE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Durable position recorded for a journal stream. Offsets are frame-header
 /// offsets and are only advanced after the corresponding sink batch succeeds.
@@ -257,6 +258,12 @@ struct QueuedRow {
 
 struct QueuedEvent {
     event_id: String,
+    /// Number of raw plus typed rows accepted for this event.
+    ///
+    /// `flush` moves the row payloads into grouped requests, so this must
+    /// remain independent of `rows` for both final accounting and timeout
+    /// accounting.
+    row_count: u64,
     rows: Vec<QueuedRow>,
     stream: String,
     payload: String,
@@ -419,6 +426,7 @@ impl ClickHouseWriter {
         let row_count = rows.len();
         let event = QueuedEvent {
             event_id: event_id.clone(),
+            row_count: row_count as u64,
             rows,
             stream: record.source.stream_name().to_owned(),
             payload: serde_json::to_string(&record.payload)
@@ -979,18 +987,56 @@ async fn run_writer(
                     }
                 }
                 None => {
-                    flush(&client, &config, &mut events, &stats).await;
+                    drain_shutdown(&client, &config, &mut rx, &mut events, &stats).await;
                     break;
                 }
             },
             _ = ticker.tick() => flush(&client, &config, &mut events, &stats).await,
             _ = shutdown.notified() => {
-                while let Some(event) = rx.recv().await {
-                    events.push(event);
-                }
-                flush(&client, &config, &mut events, &stats).await;
+                drain_shutdown(&client, &config, &mut rx, &mut events, &stats).await;
                 break;
             }
+        }
+    }
+}
+
+async fn drain_shutdown(
+    client: &Client,
+    config: &ClickHouseConfig,
+    rx: &mut mpsc::Receiver<QueuedEvent>,
+    events: &mut Vec<QueuedEvent>,
+    stats: &SharedStats,
+) {
+    let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+            if events.len() >= config.batch_size {
+                flush(client, config, events, stats).await;
+            }
+        }
+        flush(client, config, events, stats).await;
+    })
+    .await
+    .is_ok();
+
+    if !drained {
+        let mut dropped_rows = 0_u64;
+        dropped_rows += events
+            .drain(..)
+            .map(|event| event.row_count)
+            .sum::<u64>();
+        while let Ok(event) = rx.try_recv() {
+            dropped_rows += event.row_count;
+        }
+        if dropped_rows != 0 {
+            stats
+                .dropped
+                .fetch_add(dropped_rows, Ordering::Relaxed);
+            tracing::error!(
+                rows = dropped_rows,
+                timeout_ms = SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
+                "ClickHouse shutdown drain timed out; accepted rows were dropped"
+            );
         }
     }
 }
@@ -1001,26 +1047,44 @@ async fn flush(
     events: &mut Vec<QueuedEvent>,
     stats: &SharedStats,
 ) {
-    for event in events.drain(..) {
-        let row_count = event.rows.len() as u64;
-        let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
-        for QueuedRow { table, row } in event.rows {
-            grouped.entry(table).or_default().push(row);
+    if events.is_empty() {
+        return;
+    }
+    let event_count = events.len();
+    let mut grouped = BTreeMap::<&'static str, Vec<(usize, String)>>::new();
+    for (index, event) in events.iter_mut().enumerate() {
+        for QueuedRow { table, row } in event.rows.drain(..) {
+            grouped.entry(table).or_default().push((index, row));
         }
-        let mut written = 0u64;
-        let mut failure = None;
-        for (table, rows) in &grouped {
-            match insert_with_retry(client, config, table, rows, stats).await {
-                Ok(()) => written += rows.len() as u64,
-                Err(error) => {
-                    failure = Some(error);
-                    break;
+    }
+    let mut failures = vec![None::<String>; event_count];
+    let max_rows = config.batch_size.max(1);
+
+    for (table, rows) in &grouped {
+        for chunk in rows.chunks(max_rows) {
+            let active_rows = chunk
+                .iter()
+                .filter(|(index, _)| failures[*index].is_none())
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>();
+            if active_rows.is_empty() {
+                continue;
+            }
+            if let Err(error) = insert_with_retry(client, config, table, &active_rows, stats).await {
+                let error = error.to_string();
+                for (index, _) in chunk {
+                    if failures[*index].is_none() {
+                        failures[*index] = Some(error.clone());
+                    }
                 }
             }
         }
-        match failure {
+    }
+    for (index, event) in events.drain(..).enumerate() {
+        let row_count = event.row_count;
+        match failures[index].as_deref() {
             None => {
-                stats.written.fetch_add(written, Ordering::Relaxed);
+                stats.written.fetch_add(row_count, Ordering::Relaxed);
             }
             Some(error) => {
                 tracing::error!(
@@ -1035,7 +1099,7 @@ async fn flush(
                     stream: event.stream,
                     day: 0,
                     offset: 0,
-                    error: error.to_string(),
+                    error: error.to_owned(),
                     payload: event.payload,
                     failed_at_ms: now_ms(),
                 };

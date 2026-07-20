@@ -1547,7 +1547,7 @@ async fn process_frame(
     })?;
     for item in items {
         let Normalized::Event(event) = item else {
-            observability.metrics.record_unknown_symbol();
+            observability.metrics.record_filtered_event();
             continue;
         };
         observability.metrics.record_normalized_event();

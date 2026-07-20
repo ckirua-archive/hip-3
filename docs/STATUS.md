@@ -2,8 +2,7 @@
 
 **Status date:** 2026-07-20
 **Branch:** `phase/production-validation`
-**Merged PR:** [#3](https://github.com/arathi-mercat/hip-3/pull/3)
-**Merge commit:** `8ae9590b8bb442663480ca36d378e5b849fb8b56`
+**Validation baseline:** `f234302` (pre-fix deployment finding)
 
 ## Current scope
 
@@ -22,36 +21,46 @@ The repository currently provides the public market-data and persistence slice o
 - Health/readiness endpoints, Prometheus metrics, structured lifecycle logs, and a production systemd template.
 - Bounded 30-second metadata and ClickHouse HTTP requests, including persistence shutdown protection.
 
-## Verification completed
+## Verification status
 
-- `cargo test --workspace` — **82 passed, 1 ignored**.
-- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
-- `cargo test -p hip3-clickhouse --test writer_integration -- --test-threads=1 --nocapture` — **6 passed**.
-- `cargo test -p hip3-journal --test journal_behavior -- --test-threads=1 --nocapture` — **6 passed**.
-- Live reliability validation:
-  - 353 desired channels.
-  - Metadata refresh observed across the configured cadence.
-  - Forced Global and Market WebSocket interruption.
-  - Reconnect observed for both sessions.
-  - Desired-set replay observed at 6 Global and 347 Market subscriptions.
-  - No rejects, unknown markets, duplicate indicators, journal failures, or ClickHouse failures.
-- Fresh ClickHouse acceptance database `hyperliquid_acceptance_20260720b`:
-  - 1,310 raw events and 1,310 unique raw event IDs.
-  - 1,310 joined typed event IDs.
-  - 0 untyped event IDs.
-  - 0 unexpected raw-only events.
-  - 0 checkpoints and 0 dead letters, as expected for a live-only run.
-- The existing `hyperliquid` database was intentionally cleaned and is currently empty. Feed startup bootstraps its schema when production persistence is enabled.
+Deployment readiness is **not established**. The parent verification must prove a
+clean SIGINT exit, bounded drain completion, and zero unexplained persistence
+reconciliation gaps before this status can change to deployment-ready.
 
-The parent branch contains staging hardening and documentation updates. A 14-minute local no-persistence soak passed startup, health polling, and forced reconnect/replay; the deployment-scale soak remains blocked on an authorized staging host, credentials, and the selected soak duration.
+### Pre-fix systemd finding (not a pass)
 
-The deterministic tests prove persistence behavior against a loopback ClickHouse mock. The live acceptance proves connectivity and projection integrity against the local ClickHouse service. Staging soak and operational deployment validation remain separate activities.
+The local systemd deployment reached `/readyz`, but it failed acceptance:
+
+- `hip3_feed_unknown_symbols_total` rose from approximately 40,000 to 59,000
+  within minutes. The configured registry had 116 symbols, while global
+  channels legitimately carried out-of-universe symbols. These are deliberate
+  `Normalized::Ignored` filtering outcomes and must be observable through
+  `hip3_feed_filtered_events_total`, not counted as unknown-symbol failures.
+- On SIGINT, shutdown exceeded `TimeoutStopSec=45s` and systemd sent SIGKILL.
+  This is a failed stop/drain result, not a successful persistence flush.
+- ClickHouse shutdown drained accepted work one row/event at a time and final
+  reconciliation showed 3,007 raw IDs versus 3,006 typed IDs. The missing ID
+  was not durably accounted, so the result is an unexplained reconciliation
+  gap and fails acceptance.
+
+This finding is retained as the pre-fix baseline at `f234302`; it MUST NOT be
+reported as a successful deployment, soak, or persistence proof.
+
+### Required acceptance evidence
+
+The corrected run must retain `/readyz` and `/metrics` evidence, structured
+shutdown logs, final journal and `ClickHouseStats`, systemd stop/exit status,
+and raw/typed/checkpoint/dead-letter reconciliation. It must show separate
+filtered-event and true-failure counters, grouped ClickHouse batching, no
+unaccounted accepted rows, and a clean `process_exit` before the 45-second stop
+deadline. A timeout, SIGKILL, non-zero unexplained gap, or missing final
+accounting is a failure.
 
 ## Phased roadmap
 
 ### Phase 1 — Staging deployment
 
-**Goal:** run the merged system outside the development shell.
+**Goal:** run the corrected system outside the development shell.
 
 - Build and install the feed binary.
 - Apply the systemd service and environment configuration.
@@ -70,7 +79,10 @@ The deterministic tests prove persistence behavior against a loopback ClickHouse
 - Force WebSocket interruption and verify Global/Market reconnects.
 - Verify complete desired-set replay after reconnect.
 - Monitor memory, CPU, queue depth, event lag, journal growth, and ClickHouse growth.
-- Treat rejects, unknown markets, duplicate subscriptions, journal drops, and ClickHouse failures as acceptance failures.
+- Treat expected out-of-universe filtering as observable
+  `hip3_feed_filtered_events_total`; treat true unknown-symbol failures,
+  rejects, duplicate subscriptions, journal drops, and ClickHouse failures as
+  acceptance failures.
 
 **Decision:** define the staging acceptance duration: 4, 12, or 24 hours.
 

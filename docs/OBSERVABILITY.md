@@ -31,7 +31,8 @@ All metrics use the `hip3_feed_` prefix and have no market or credential labels:
 | --- | --- | --- |
 | `decoded_events_total` | counter | Websocket frames decoded |
 | `normalized_events_total` | counter | Events normalized and accepted by the runtime |
-| `unknown_symbols_total` | counter | Frames ignored because their symbol is unknown |
+| `filtered_events_total` | counter | Expected out-of-universe items deliberately filtered by normalization; not a failure |
+| `unknown_symbols_total` | counter | Genuine unknown-symbol/identity failures; expected filtered items do not increment this counter |
 | `malformed_payloads_total` | counter | Decode/normalization failures |
 | `subscription_acks_total` | counter | Subscription acknowledgements |
 | `subscription_rejects_total` | counter | Rejected subscription responses |
@@ -47,6 +48,22 @@ All metrics use the `hip3_feed_` prefix and have no market or credential labels:
 | `metadata_ready` | gauge | Initial/last metadata discovery succeeded |
 | `subscriptions_ready` | gauge | All desired subscriptions have acknowledgements |
 | `health_snapshot` | gauge | Synchronous feed health evaluator result (`1` healthy) |
+
+### Filtering versus failure
+
+Normalization can emit `Normalized::Ignored` for a decoded item whose market is
+outside the current metadata registry. This is expected filtering: it is
+observable through `hip3_feed_filtered_events_total` and must not be treated as
+an unknown-symbol incident. A genuine identity/registry failure increments
+`hip3_feed_unknown_symbols_total`; malformed wire data increments
+`hip3_feed_malformed_payloads_total`. Acceptance records MUST report filtered
+volume separately from failure counters and MUST investigate any non-zero
+unknown-symbol or malformed count.
+
+The filtered counter can be high when global channels contain symbols outside
+the configured universe. Its value is evidence of filtering, not evidence of
+data loss or a deployment failure.
+
 ### Metric coverage and false-zero rules
 
 `/metrics` is intentionally a small feed-process surface. It does **not**
@@ -79,6 +96,10 @@ service-level objective:
 - Any increase in `journal_queue_drops_total`, `fanout_drops_total`, or
   `rate(hip3_feed_malformed_payloads_total[5m]) > 0`: page or immediately
   investigate; these are loss or protocol signals, not normal load shedding.
+- Any increase in `hip3_feed_unknown_symbols_total`: investigate as a genuine
+  identity/registry failure. `hip3_feed_filtered_events_total` is expected
+  filtering and is not an alert by itself; monitor it for universe changes but
+  do not page solely on volume.
 - Any new ClickHouse failure, queue drop, or dead-letter row: page for an
   enabled persistence sink. A dead letter may be intentionally created by a
   controlled replay test, but it must be tagged to that run and reconciled
@@ -142,6 +163,23 @@ string and retry delay. Common events include `startup`, `metadata_ready`,
 `shutdown_signal`, and `process_exit`. Existing human-readable TCP diagnostics
 remain for compatibility. Log collection should parse the JSON records and avoid
 recording environment values that may contain credentials.
+
+## Shutdown and persistence evidence
+
+On SIGINT the service closes intake, drains the bounded journal and ClickHouse
+queues, and emits final sink statistics before `process_exit`. ClickHouse
+events are sent in grouped JSONEachRow batches by destination table; a batch
+failure is retried and then represented by failure/dead-letter accounting.
+Accepted rows MUST be either durably written or explicitly accounted as failed,
+dead-lettered, or dropped. A clean shutdown with unexplained raw/typed
+reconciliation gaps is a failure even when `/readyz` was healthy.
+
+The systemd stop deadline is `TimeoutStopSec=45s`. Acceptance evidence MUST
+show the SIGINT timestamp, final `ClickHouseStats`/journal statistics, the
+`process_exit` record, and a clean service exit before that deadline. A
+SIGKILL, timeout, or missing final accounting is a failed deployment result.
+`/readyz` proves startup and subscription convergence only; it is not shutdown
+or persistence proof.
 
 ## systemd and Kubernetes
 
