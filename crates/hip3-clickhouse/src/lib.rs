@@ -485,7 +485,10 @@ impl ClickHouseWriter {
             .next_batch(cursor, self.config.batch_size)
             .map_err(|error| ClickHouseError::ReplayCheckpoint(error.to_string()))?;
         let mut outcome = ReplayBatchOutcome::default();
-        let mut checkpoint_updated_at_ms = checkpoint.as_ref().map_or(0, |value| value.updated_at_ms);
+        let mut checkpoint_updated_at_ms =
+            checkpoint.as_ref().map_or(0, |value| value.updated_at_ms);
+        let mut pending = Vec::with_capacity(frames.len());
+
         for frame in frames {
             let next_cursor = next_cursor(&frame.cursor, frame.payload.len());
             checkpoint_updated_at_ms =
@@ -533,69 +536,88 @@ impl ClickHouseWriter {
             } else {
                 frame.event_id.clone()
             };
-            let raw = serde_json::to_string(&EventRow::from_record_with_id(&record, event_id.clone()))
+            let raw = serde_json::to_string(&EventRow::from_record_with_id(&record, event_id))
                 .map_err(|error| ClickHouseError::ReplayDecode(error.to_string()))?;
-            let projections = project_event(&record, &event_id);
             let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
             grouped.entry(TABLE).or_default().push(raw);
-            for ProjectionRow { table, row } in projections {
+            for ProjectionRow { table, row } in project_event(&record, &frame.cursor.event_id()) {
                 grouped.entry(table).or_default().push(row);
             }
-            let mut inserted = true;
-            let mut inserted_rows = 0u64;
-            for (table, rows) in &grouped {
-                match insert_with_retry(
+            pending.push((frame, next_checkpoint, grouped));
+        }
+
+        if pending.is_empty() {
+            return Ok(outcome);
+        }
+
+        let mut grouped = BTreeMap::<&'static str, Vec<String>>::new();
+        for (_, _, rows) in &pending {
+            for (table, table_rows) in rows {
+                grouped.entry(table).or_default().extend(table_rows.iter().cloned());
+            }
+        }
+        let mut inserted_rows = 0_u64;
+        let mut failure = None;
+        for (table, rows) in &grouped {
+            if let Err(error) =
+                insert_with_retry(&self.client, &self.config, table, rows, &self.stats).await
+            {
+                failure = Some(error);
+                break;
+            }
+            inserted_rows += rows.len() as u64;
+        }
+
+        if let Some(error) = failure {
+            let rejected = pending.len();
+            for (frame, next_checkpoint, _) in pending {
+                tracing::error!(
+                    error = %error,
+                    stream = stream.stream_name(),
+                    event_id = %frame.cursor.event_id(),
+                    "ClickHouse journal replay batch failed"
+                );
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                let dead = dead_letter_row(&frame, error.to_string());
+                insert_dead_letter_with_retry(
                     &self.client,
                     &self.config,
-                    table,
-                    rows,
                     &self.stats,
+                    &dead,
                 )
-                .await
-                {
-                    Ok(()) => inserted_rows += rows.len() as u64,
-                    Err(error) => {
-                        tracing::error!(
-                            error = %error,
-                            stream = stream.stream_name(),
-                            event_id = %event_id,
-                            "ClickHouse journal replay insert failed"
-                        );
-                        self.stats.failed.fetch_add(rows.len() as u64, Ordering::Relaxed);
-                        inserted = false;
-                        let dead = dead_letter_row(&frame, error.to_string());
-                        insert_dead_letter_with_retry(
-                            &self.client,
-                            &self.config,
-                            &self.stats,
-                            &dead,
-                        )
-                        .await?;
-                        self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                }
+                .await?;
+                store_checkpoint(
+                    &self.client,
+                    &self.config,
+                    &self.stats,
+                    &next_checkpoint,
+                )
+                .await?;
+                self.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .checkpoints_advanced
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            if inserted {
-                self.stats.written.fetch_add(inserted_rows, Ordering::Relaxed);
-                outcome.accepted += 1;
-            } else {
-                outcome.rejected += 1;
-            }
-            // Both successful insertion and durable dead-lettering are safe
-            // acknowledgement points. Never move this before either operation.
-            store_checkpoint(
-                &self.client,
-                &self.config,
-                &self.stats,
-                &next_checkpoint,
-            )
-            .await?;
+            outcome.rejected += rejected;
+        } else {
             self.stats
-                .checkpoints_advanced
-                .fetch_add(1, Ordering::Relaxed);
-            outcome.checkpoint_advanced = true;
+                .written
+                .fetch_add(inserted_rows, Ordering::Relaxed);
+            outcome.accepted += pending.len();
+            if let Some((_, next_checkpoint, _)) = pending.last() {
+                store_checkpoint(
+                    &self.client,
+                    &self.config,
+                    &self.stats,
+                    next_checkpoint,
+                )
+                .await?;
+                self.stats
+                    .checkpoints_advanced
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
+        outcome.checkpoint_advanced = true;
         Ok(outcome)
     }
 }
