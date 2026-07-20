@@ -1,22 +1,30 @@
 use hip3_clickhouse::{ClickHouseConfig, ClickHouseConfigError, ClickHouseError, ClickHouseWriter};
 use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter, StreamId};
 use hip3_feed::{
-    normalize_frame, ClientError, FanoutError, FeedConfig, FeedEventFanout, FeedRuntime,
-    FeedRuntimeError, JournalEnqueueResult, JournalSink, MetadataDiscovery, MetadataError,
-    NormalizeError, Normalized, SinkEnqueueOutcome,
+    normalize_frame, ClientError, EventTimestamps, FanoutError, FeedConfig, FeedEventFanout,
+    FeedHealthMonitor, FeedMetrics, FeedRuntime, FeedRuntimeError, HealthObservation,
+    HealthSnapshot, JournalEnqueueResult, JournalSink, MetadataDiscovery, MetadataError,
+    NormalizeError, Normalized, ReadinessState, SinkEnqueueOutcome,
 };
 use hip3_feed_ws::{
     encode_subscription_request, LiveWebSocketConfig, LiveWebSocketEvent, LiveWebSocketRunner,
     INITIAL_INTERLEAVE_BATCH_SIZE,
 };
-use hip3_types::{FeedChannel, FeedEvent, JournalRecord, MarketKey, SubscriptionKey};
+use hip3_types::{
+    FeedChannel, FeedEvent, JournalRecord, MarketKey, SubscriptionAckStatus, SubscriptionKey,
+    SubscriptionState,
+};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinSet;
 
 #[derive(Debug, Error)]
@@ -37,6 +45,8 @@ enum StartupError {
     Io(#[from] io::Error),
     #[error("feed runtime failed: {0}")]
     Run(#[from] RunError),
+    #[error("observability listener configuration failed: {0}")]
+    ObservabilityConfig(String),
 }
 
 struct ClickHouseSink(Arc<ClickHouseWriter>);
@@ -74,6 +84,7 @@ impl JournalSink for CompositeSink {
             match sink.try_enqueue(record.clone()) {
                 Ok(value) => accepted |= value,
                 Err(error) => {
+                    structured_log("error", "journal_sink_enqueue_failed", json!({"error": safe_error(&error)}));
                     eprintln!("hip3-feed: journal sink enqueue failed: {error}");
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -115,34 +126,181 @@ enum RunError {
     Io(#[from] io::Error),
 }
 
+#[derive(Clone)]
+struct ObservabilityState {
+    metrics: FeedMetrics,
+    readiness: Arc<RwLock<ReadinessState>>,
+    health: Arc<RwLock<Option<HealthSnapshot>>>,
+}
+
+impl ObservabilityState {
+    fn new() -> Self {
+        Self {
+            metrics: FeedMetrics::new(),
+            readiness: Arc::new(RwLock::new(ReadinessState::default())),
+            health: Arc::new(RwLock::new(None)),
+        }
+    }
+}
+
+fn structured_log(level: &str, event: &str, fields: serde_json::Value) {
+    let mut record = serde_json::Map::new();
+    record.insert("level".to_owned(), json!(level));
+    record.insert("event".to_owned(), json!(event));
+    if let Some(object) = fields.as_object() {
+        record.extend(object.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    eprintln!("{}", serde_json::Value::Object(record));
+}
+
+fn safe_error(error: impl std::fmt::Display) -> String {
+    let mut sanitized = String::new();
+    for token in error.to_string().split_whitespace() {
+        if !sanitized.is_empty() {
+            sanitized.push(' ');
+        }
+        if token.contains("://") {
+            sanitized.push_str("[redacted-url]");
+        } else {
+            sanitized.push_str(token);
+        }
+        if sanitized.len() >= 512 {
+            sanitized.truncate(512);
+            break;
+        }
+    }
+    sanitized
+}
+
+fn health_bind_addr() -> Result<SocketAddr, StartupError> {
+
+    let host = env::var("HL_HEALTH_HOST")
+        .or_else(|_| env::var("HIP3_HEALTH_HOST"))
+        .unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = env::var("HL_HEALTH_PORT")
+        .or_else(|_| env::var("HIP3_HEALTH_PORT"))
+        .unwrap_or_else(|_| "6003".to_owned());
+    format!("{host}:{port}")
+        .parse()
+        .map_err(|error| StartupError::ObservabilityConfig(format!("{host}:{port}: {error}")))
+}
+
+async fn observability_server(
+    listener: TcpListener,
+    state: ObservabilityState,
+    mut shutdown: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = serve_observability(stream, state).await {
+                        structured_log("warn", "observability_request_failed", json!({"error": safe_error(&error)}));
+                    }
+                });
+            }
+            _ = &mut shutdown => break,
+        }
+    }
+    Ok(())
+}
+
+async fn serve_observability(mut stream: TcpStream, state: ObservabilityState) -> io::Result<()> {
+    let mut request = [0_u8; 4096];
+    let count = stream.read(&mut request).await?;
+    let request = String::from_utf8_lossy(&request[..count]);
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let (status, content_type, body) = match path {
+        "/metrics" => {
+            let readiness = state.readiness.read().await.clone();
+            let health = state.health.read().await;
+            let mut body = state.metrics.render_prometheus();
+            body.push_str(&format!(
+                "# TYPE hip3_feed_liveness gauge\nhip3_feed_liveness 1\n# TYPE hip3_feed_ready gauge\nhip3_feed_ready {}\n# TYPE hip3_feed_metadata_ready gauge\nhip3_feed_metadata_ready {}\n# TYPE hip3_feed_subscriptions_ready gauge\nhip3_feed_subscriptions_ready {}\n",
+                u8::from(readiness.ready()),
+                u8::from(readiness.metadata_ready),
+                u8::from(readiness.subscriptions_ready),
+            ));
+            if let Some(snapshot) = health.as_ref() {
+                body.push_str(&format!(
+                    "# TYPE hip3_feed_health_snapshot gauge\nhip3_feed_health_snapshot {}\n",
+                    u8::from(snapshot.healthy)
+                ));
+            }
+            ("200 OK", "text/plain; version=0.0.4", body)
+        }
+        "/healthz" => ("200 OK", "application/json", "{\"status\":\"ok\"}".to_owned()),
+        "/readyz" => {
+            let readiness = state.readiness.read().await.clone();
+            let health = state.health.read().await;
+            let reason = readiness.reasons();
+            let body = json!({
+                "status": if readiness.ready() {"ready"} else {"not_ready"},
+                "startup_complete": readiness.startup_complete,
+                "metadata_ready": readiness.metadata_ready,
+                "subscriptions_ready": readiness.subscriptions_ready,
+                "reasons": reason,
+                "last_error": readiness.last_error,
+                "health_snapshot": health.as_ref().map(|snapshot| snapshot.healthy),
+            })
+            .to_string();
+            (if readiness.ready() { "200 OK" } else { "503 Service Unavailable" }, "application/json", body)
+        }
+        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_owned()),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("hip3-feed: {error}");
+        structured_log("error", "process_exit", json!({"error": safe_error(&error)}));
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<(), StartupError> {
     let config = FeedConfig::from_env()?;
-    eprintln!(
-        "hip3-feed: starting network={} live={} listen={}:{}",
-        config.network, config.live, config.listen_host, config.listen_port
+    let observability = ObservabilityState::new();
+    let health_addr = health_bind_addr()?;
+    let health_listener = TcpListener::bind(health_addr).await?;
+    structured_log(
+        "info",
+        "startup",
+        json!({"network": config.network.to_string(), "live": config.live, "tcp_host": config.listen_host, "tcp_port": config.listen_port, "health_addr": health_addr.to_string()}),
     );
+    let (health_shutdown_tx, health_shutdown_rx) = oneshot::channel();
+    let health_state = observability.clone();
+    let health_task = tokio::spawn(async move {
+        observability_server(health_listener, health_state, health_shutdown_rx).await
+    });
 
     // Discovery is intentionally performed before binding the serving socket. A
     // process never advertises an empty or partial market universe.
     let discovery = MetadataDiscovery::new(config.info_url.clone())?;
     let snapshot = discovery.discover().await?;
-    eprintln!(
-        "hip3-feed: discovered {} active/known symbols",
-        snapshot.registry.len()
-    );
+    structured_log("info", "metadata_ready", json!({"symbols": snapshot.registry.len()}));
     let mut runtime = FeedRuntime::new(snapshot.clone())?;
+    {
+        let mut readiness = observability.readiness.write().await;
+        readiness.metadata_ready = true;
+    }
     eprintln!(
         "hip3-feed: complete subscription set has {} channels",
         runtime.core().desired_subscriptions().len()
     );
+
 
     let journal_writer = if let Some(root) = config.journal_dir.as_ref() {
         let writer = JournalWriter::open_with_config(
@@ -213,18 +371,31 @@ async fn run() -> Result<(), StartupError> {
         "hip3-feed: TCP server listening on {}",
         listener.local_addr()?
     );
+    {
+        let mut readiness = observability.readiness.write().await;
+        readiness.startup_complete = true;
+    }
+    structured_log("info", "tcp_listening", json!({"address": listener.local_addr()?.to_string()}));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_fanout = fanout.clone();
     let server_task =
         tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
-
     let result = if config.live {
-        run_live(&config, &discovery, &mut runtime, fanout.clone(), clickhouse_writer.as_deref()).await
+        run_live(
+            &config,
+            &discovery,
+            &mut runtime,
+            fanout.clone(),
+            clickhouse_writer.as_deref(),
+            observability.clone(),
+        )
+        .await
     } else {
         eprintln!("hip3-feed: live transport disabled (set HL_FEED_LIVE=true to connect)");
         tokio::signal::ctrl_c().await.map_err(StartupError::Io)?;
         Ok(())
     };
+
 
     let _ = shutdown_tx.send(());
     match server_task.await {
@@ -234,6 +405,12 @@ async fn run() -> Result<(), StartupError> {
     }
 
     runtime.set_journal_sink(None);
+    let _ = health_shutdown_tx.send(());
+    match health_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => structured_log("warn", "observability_server_stopped", json!({"error": safe_error(&error)})),
+        Err(error) => structured_log("warn", "observability_task_failed", json!({"error": safe_error(&error)})),
+    }
     if let Some(writer) = journal_writer {
         if let Ok(writer) = Arc::try_unwrap(writer) {
             writer.flush().await.map_err(StartupError::Journal)?;
@@ -740,6 +917,7 @@ async fn run_slot(
                             break runner;
                         }
                         Err(error) => {
+                            structured_log("warn", "websocket_connect_failed", json!({"slot": format!("{slot:?}"), "error": safe_error(&error), "retry_ms": reconnect_delay.as_millis()}));
                             eprintln!(
                                 "hip3-feed: {slot:?} websocket connect failed: {error}; retrying in {reconnect_delay:?}"
                             );
@@ -800,6 +978,7 @@ async fn run_slot(
                 }
             }
             Err(error) => {
+                structured_log("warn", "initial_subscription_failed", json!({"slot": format!("{slot:?}"), "error": safe_error(&error), "retry_ms": reconnect_delay.as_millis()}));
                 eprintln!(
                     "hip3-feed: {slot:?} initial subscription failed: {error}; retrying in {reconnect_delay:?}"
                 );
@@ -941,6 +1120,7 @@ async fn run_slot(
                     }
                     Ok(Some(LiveWebSocketEvent::Ping(_))) | Ok(Some(LiveWebSocketEvent::Pong(_))) => {}
                     Ok(Some(LiveWebSocketEvent::Close(info))) => {
+                        structured_log("info", "websocket_closed", json!({"slot": format!("{slot:?}"), "code": info.code, "reason": info.reason.as_ref().map(safe_error)}));
                         eprintln!(
                             "hip3-feed: {slot:?} websocket closed code={:?} reason={:?}",
                             info.code, info.reason
@@ -949,6 +1129,7 @@ async fn run_slot(
                     }
                     Ok(None) => {
                         eprintln!("hip3-feed: {slot:?} websocket ended without CloseInfo");
+                        structured_log("warn", "websocket_ended", json!({"slot": format!("{slot:?}")}));
                         break;
                     }
                     Err(error) => {
@@ -962,6 +1143,7 @@ async fn run_slot(
         if !rejection_seen {
             reconnect_delay = reconnect_initial;
         }
+        structured_log("warn", "websocket_disconnected", json!({"slot": format!("{slot:?}"), "retry_ms": reconnect_delay.as_millis()}));
         eprintln!("hip3-feed: {slot:?} websocket disconnected; reconnecting independently");
         let retry_sleep = tokio::time::sleep(reconnect_delay);
         tokio::pin!(retry_sleep);
@@ -985,6 +1167,7 @@ async fn run_live(
     runtime: &mut FeedRuntime,
     fanout: FeedEventFanout,
     clickhouse: Option<&ClickHouseWriter>,
+    observability: ObservabilityState,
 ) -> Result<(), RunError> {
     let mut websocket_config = LiveWebSocketConfig::url(config.feed_ws_url.clone());
     websocket_config.request_min_interval = config.ws_request_min_interval;
@@ -1014,7 +1197,13 @@ async fn run_live(
     ));
     let _ = global_tx.send(SlotCommand::Desired(global_keys)).await;
     let _ = market_tx.send(SlotCommand::Desired(market_keys)).await;
-
+    let mut subscription_state = SubscriptionState::from_registry(runtime.registry());
+    observability.metrics.set_subscription_pending(
+        subscription_state.missing_acknowledgements().len() as u64
+    );
+    let mut timestamps = EventTimestamps::default();
+    let health_monitor = FeedHealthMonitor::default();
+    publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
     let result = async {
         let mut refresh = tokio::time::interval(config.metadata_refresh);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1023,15 +1212,34 @@ async fn run_live(
             tokio::select! {
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
-                    eprintln!("hip3-feed: shutdown signal received");
+                    structured_log("info", "shutdown_signal", json!({}));
                     break;
                 }
                 event = events_rx.recv() => {
                     let Some(event) = event else { break };
                     match event {
-                        SlotEvent::Frame(frame) => process_frame(frame, runtime, &fanout)?,
-                        SlotEvent::Refresh(report) => runtime.record_subscription_refresh(report),
-                        SlotEvent::Reconnected => runtime.record_reconnect(),
+                        SlotEvent::Frame(frame) => {
+                            process_frame(
+                                frame,
+                                runtime,
+                                &fanout,
+                                &mut subscription_state,
+                                &mut timestamps,
+                                &observability,
+                                &health_monitor,
+                            ).await?
+                        }
+                        SlotEvent::Refresh(report) => {
+                            runtime.record_subscription_refresh(report);
+                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                        }
+                        SlotEvent::Reconnected => {
+                            runtime.record_reconnect();
+                            subscription_state.on_disconnect();
+                            observability.metrics.record_reconnect();
+                            observability.readiness.write().await.subscriptions_ready = false;
+                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                        }
                     }
                 }
                 _ = refresh.tick() => {
@@ -1044,6 +1252,13 @@ async fn run_live(
                                 writer.sync_instruments_from_metadata(&snapshot.database_symbols, received_at).await?;
                             }
                             runtime.apply_metadata_snapshot(snapshot, received_at)?;
+                            subscription_state.reconcile(runtime.registry());
+                            let mut readiness = observability.readiness.write().await;
+                            readiness.metadata_ready = true;
+                            readiness.last_error = None;
+                            observability.metrics.set_subscription_pending(
+                                subscription_state.missing_acknowledgements().len() as u64
+                            );
                             let after = runtime.core().desired_subscriptions();
                             let (global_before, market_before) = hip3_feed::orchestrator::partition_subscriptions(&before);
                             let (global_after, market_after) = hip3_feed::orchestrator::partition_subscriptions(after);
@@ -1053,8 +1268,15 @@ async fn run_live(
                             if market_before != market_after {
                                 let _ = market_tx.send(SlotCommand::Desired(market_after)).await;
                             }
+                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
                         }
-                        Err(error) => eprintln!("hip3-feed: metadata refresh stale: {error}"),
+                        Err(error) => {
+                            let mut readiness = observability.readiness.write().await;
+                            readiness.metadata_ready = false;
+                            readiness.last_error = Some("metadata refresh failed".to_owned());
+                            structured_log("warn", "metadata_refresh_failed", json!({"error": safe_error(&error)}));
+                            publish_health(&observability, runtime, &subscription_state, &timestamps, &health_monitor).await;
+                        }
                     }
                 }
             }
@@ -1069,21 +1291,91 @@ async fn run_live(
     result
 }
 
-fn process_frame(
+async fn publish_health(
+    observability: &ObservabilityState,
+    runtime: &FeedRuntime,
+    subscriptions: &SubscriptionState,
+    timestamps: &EventTimestamps,
+    monitor: &FeedHealthMonitor,
+) {
+    let runtime_health = runtime.health();
+    let mut observation = HealthObservation::new(
+        now_ms(),
+        runtime_health.core,
+        subscriptions.clone(),
+    );
+    observation.timestamps = timestamps.clone();
+    observation.reconnect_count = runtime_health.subscriptions.reconnect_count;
+    observation.journal = runtime_health
+        .journal
+        .map(|stats| hip3_feed::JournalHealth {
+            queue_len: stats.len,
+            queue_capacity: stats.capacity,
+            dropped: stats.dropped,
+        })
+        .unwrap_or_default();
+    observation.fanout = hip3_feed::FanoutHealth::default();
+    let snapshot = monitor.evaluate(&observation);
+    let subscriptions_ready = !subscriptions.desired().is_empty()
+        && subscriptions.missing_acknowledgements().is_empty();
+    {
+        let mut readiness = observability.readiness.write().await;
+        readiness.subscriptions_ready = subscriptions_ready;
+    }
+    *observability.health.write().await = Some(snapshot);
+}
+
+async fn process_frame(
     frame: hip3_feed_ws::DecodedFrame,
     runtime: &mut FeedRuntime,
     fanout: &FeedEventFanout,
+    subscriptions: &mut SubscriptionState,
+    timestamps: &mut EventTimestamps,
+    observability: &ObservabilityState,
+    monitor: &FeedHealthMonitor,
 ) -> Result<(), RunError> {
+    observability.metrics.record_decoded_event();
     let received_at = now_ms();
-    for item in normalize_frame(frame, runtime.registry(), received_at)? {
+    let items = normalize_frame(frame, runtime.registry(), received_at).inspect_err(|error| {
+        observability.metrics.record_malformed_payload();
+        let _ = error;
+    })?;
+    for item in items {
         let Normalized::Event(event) = item else {
+            observability.metrics.record_unknown_symbol();
             continue;
         };
-        runtime.ingest(event.clone())?;
-        fanout.try_publish(&event)?;
+        observability.metrics.record_normalized_event();
+        if let FeedEvent::SubscriptionStatus(status) = &event {
+            timestamps.record_channel(status.key.clone(), status.received_at_ms);
+            match status.status {
+                SubscriptionAckStatus::Subscribed | SubscriptionAckStatus::Unsubscribed => {
+                    observability.metrics.record_subscription_ack();
+                }
+                SubscriptionAckStatus::Rejected => observability.metrics.record_subscription_reject(),
+            }
+            match status.status {
+                SubscriptionAckStatus::Subscribed => subscriptions.acknowledge(status.key.clone()),
+                SubscriptionAckStatus::Unsubscribed => subscriptions.mark_unsubscribed([status.key.clone()]),
+                SubscriptionAckStatus::Rejected => subscriptions.reject(status.key.clone()),
+            }
+            observability.metrics.set_subscription_pending(
+                subscriptions.missing_acknowledgements().len() as u64
+            );
+        }
+        observability.metrics.record_event_age_ms(0);
+        let ingest = runtime.ingest(event.clone())?;
+        observability.metrics.record_journal_writes(ingest.persistence.accepted_count());
+        observability.metrics.record_journal_queue_drops(ingest.persistence.dropped_count());
+        if let Err(error) = fanout.try_publish(&event) {
+            observability.metrics.record_fanout_drop();
+            return Err(error.into());
+        }
     }
+    publish_health(observability, runtime, subscriptions, timestamps, monitor).await;
     Ok(())
 }
+
 
 async fn tcp_server(
     listener: TcpListener,
@@ -1146,5 +1438,36 @@ mod initial_subscription_diagnostics_tests {
             format_initial_subscription_progress(SlotId::Market, 32, 97, 4),
             "Market initial subscription progress sent=32/97 inbound_serviced=4"
         );
+    }
+}
+
+#[cfg(test)]
+mod observability_endpoint_tests {
+    use super::{serve_observability, ObservabilityState};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn readiness_and_metrics_endpoints_are_http_safe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = ObservabilityState::new();
+        {
+            let mut readiness = state.readiness.write().await;
+            readiness.startup_complete = true;
+            readiness.metadata_ready = true;
+            readiness.subscriptions_ready = true;
+        }
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_observability(stream, state).await.unwrap();
+        });
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        task.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("\"status\":\"ready\""));
     }
 }
