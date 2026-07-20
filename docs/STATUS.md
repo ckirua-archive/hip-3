@@ -1,8 +1,8 @@
 # HIP-3 implementation status
 
 **Status date:** 2026-07-20
-**Branch:** `phase/production-validation`
-**Validation baseline:** `07b87cd` (corrected deployment fixes; pre-fix evidence retained below)
+**Branch:** `main`
+**Validation baseline:** `a3dd774` (replay batching and reconnect acknowledgement retry merged)
 
 ## Current scope
 
@@ -21,33 +21,55 @@ The repository currently provides the public market-data and persistence slice o
 - Health/readiness endpoints, Prometheus metrics, structured lifecycle logs, and a production systemd template.
 - Bounded 30-second metadata and ClickHouse HTTP requests, including persistence shutdown protection.
 
+## Public data status
+
+The public market-data feed is functionally complete for its declared scope:
+
+- HYPE perpetual, HYPE spot, and HIP-3 perpetual metadata.
+- `allMids`, `allDexsAssetCtxs`, `activeAssetCtx`, `l2Book`, and `trades`.
+- Length-prefixed MessagePack TCP delivery on port `6002`.
+- WebSocket reconnect, desired-set replay, and retry of missing subscription
+  acknowledgements every five seconds on a live connection.
+- Bounded local journaling and ClickHouse raw/typed persistence.
+- Stable `event_id` correlation, checkpoints, dead letters, readiness, metrics,
+  and structured lifecycle logs.
+
+The following acceptance evidence is currently observed:
+
+- Service active under systemd.
+- `/readyz`: `status=ready`, `metadata_ready=true`,
+  `subscriptions_ready=true`.
+- `unknown_symbols_total=0`.
+- `journal_queue_drops_total=0`.
+- Current raw/typed reconciliation: `1,865` intentional raw-only symbol
+  snapshot IDs and `0` unexpected raw-only IDs.
+- ClickHouse checkpoints: `6`; dead letters: `0`.
+- Clean restart persistence result: `written=19,511,389`, `failed=0`,
+  `dropped=0`.
+
+### Remaining public-data validation
+
+The implementation is deployed and operationally healthy. The remaining
+validation item is to observe a natural WebSocket expiry after the reconnect
+acknowledgement retry fix and confirm that `subscription_pending` returns to
+zero without a service restart. Then retain a longer uninterrupted post-fix
+soak and final clean-shutdown reconciliation.
+
+Production alerts must cover readiness loss, nonzero pending subscriptions after
+the reconnect recovery window, unknown symbols, journal queue drops, dead
+letters, persistence failures, journal growth, and stale event age.
+
+### Intentional public-data boundaries
+
+- No full-universe depth firehose.
+- `l2Book` and `trades` remain limited to the configured instrument allowlist.
+- Private OMS, signing, strategy, and live execution are separate scope.
+
 ## Verification status
 
-The corrected deployment is installed and running under systemd on the local
-host. It reached `/readyz` with `status=ready`, `metadata_ready=true`,
-`subscriptions_ready=true`, and `unknown_symbols_total=0`. A fresh isolated
-ClickHouse database and journal were used for the corrected acceptance.
-
-The initial soak is running against `hyperliquid_deploy_soak_20260720`; evidence
-is being appended to `/var/tmp/hip3-fixed-deployment-soak.tsv`. The first
-three one-minute samples remained systemd-active and ready, with zero unknown
-symbols and zero reconnects. This is an in-progress soak, not yet a multi-hour
-reliability claim.
-
-### Corrected deployment acceptance
-
-- Build/install: release `hip3-feed` installed at `/opt/hip3/bin/hip3-feed`.
-- Clean start: ready after the initial 353-channel subscription set.
-- Clean stop: systemd `Result=success`, `ExecMainStatus=0`; persistence logged
-  `written=37570 failed=0 dropped=0`.
-- Fresh reconciliation: raw-only rows were limited to the intentional
-  `SymbolsSnapshot`; unexpected raw-only rows were zero; checkpoints and dead
-  letters were zero.
-
-Deployment-ready status is **provisionally healthy; long-duration soak
-incomplete**. Do not report the multi-hour reliability phase as complete until
-the soak has run for the selected operational duration and its final
-reconciliation has been captured.
+The corrected deployment fixes are merged to `main`. Earlier pre-fix failures
+remain documented below as historical evidence and must not be confused with
+the current deployment state.
 
 ### Pre-fix systemd finding (not a pass)
 
