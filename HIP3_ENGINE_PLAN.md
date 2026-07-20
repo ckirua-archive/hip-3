@@ -15,8 +15,8 @@ The engine should treat the complete validated HYPE + HIP-3 metadata universe as
 
 ## 2. Goals
 
-- Receive and normalize low-latency public market data for HYPE and configured HIP-3 instruments.
-- Maintain local top-of-book and, where required, bounded L2 depth state.
+- Receive and normalize low-latency public market data for the complete active HYPE + HIP-3 universe.
+- Maintain local top-of-book and, where required, bounded L2 depth state for the discovered active registry.
 - Provide deterministic symbol and asset-ID resolution for primary HYPE and HIP-3 DEX markets.
 - Support strategy processes without exposing private credentials to market-data components.
 - Provide a private OMS path for account state and order execution.
@@ -41,7 +41,7 @@ Every instrument must have an explicit internal identity and a resolved Hyperliq
 
 - Primary Hyperliquid perp coin: `HYPE`.
 - Optional spot pair: `HYPE/USDC` using the exchange's spot coin identifier.
-- HYPE is the default depth subscription when no custom configuration is supplied.
+- HYPE is included in the complete discovered public-data universe; depth is not restricted to HYPE when live feed operation is enabled.
 
 ### 4.2 HIP-3
 
@@ -51,9 +51,9 @@ Every instrument must have an explicit internal identity and a resolved Hyperliq
 - The engine must resolve the DEX metadata before subscribing or generating an order.
 - Asset-ID calculation must use the DEX index and market index returned by metadata; it must not infer IDs from the coin string alone.
 
-### 4.3 Allowlist and metadata invariant
+### 4.3 Universe and metadata invariant
 
-The effective universe is:
+The effective public-data universe is:
 
 ```text
 HYPE perp
@@ -61,7 +61,12 @@ HYPE perp
 + all eligible HIP-3 perps from a complete valid metadata snapshot
 ```
 
-Unknown, delisted, malformed, or metadata-inconsistent instruments are rejected or pruned before they can stall the public WebSocket or reach the OMS. A partial metadata response must not clear a previously valid universe.
+Depth and trades are subscribed for every active market in that discovered
+registry. There is no manually maintained instrument allowlist.
+
+Unknown, delisted, malformed, or metadata-inconsistent instruments are rejected
+or pruned before they can stall the public WebSocket or reach the OMS. A partial
+metadata response must not clear a previously valid universe.
 
 
 ## 5. Process architecture
@@ -86,7 +91,7 @@ Responsibilities:
 
 - Fetch and refresh primary/HIP-3 metadata.
 - Build the narrow symbol registry.
-- Subscribe only to configured HYPE and HIP-3 channels.
+- Subscribe to the complete discovered active HYPE and HIP-3 channel universe.
 - Decode mids, asset contexts, L2 books, and trades.
 - Maintain bounded local state.
 - Fan out normalized events to strategy clients.
@@ -153,10 +158,10 @@ Initial OMS operations:
 
 - Store prices, sizes, funding, and related numeric values in fixed-point representations for hot-path calculations.
 - Preserve exchange decimal-string conventions at wire boundaries.
-- Keep the feed book cache bounded by the configured instrument universe.
+- Keep the feed book cache bounded by the discovered active registry.
 - Prefer full book snapshots for correctness; emit diffs only when cheaper and sequence-safe.
 - Reconnect and resubscribe from the authoritative local subscription map.
-- Refresh metadata periodically and reconcile the configured allowlist after every successful refresh.
+- Refresh metadata periodically and reconcile the complete desired set after every successful refresh.
 - Treat a missing or invalid HIP-3 metadata entry as unavailable, not as a generic primary-market instrument.
 - Keep journaling asynchronous and bounded; disk pressure must not block feed fan-out or order submission.
 
@@ -170,15 +175,13 @@ Suggested environment variables:
 | `PORT_HIP3_FEED` | `6002` | Feed TCP port |
 | `PORT_HIP3_OMS` | `7000` | OMS TCP port |
 | `HL_FEED_LIVE` | disabled | Enable live public connectivity |
-| `HL_FEED_DEPTH_COINS` | `HYPE` | Primary depth instruments |
-| `HL_FEED_HIP3_COINS` | empty | HIP-3 allowlist |
 | `HL_META_REFRESH_SECS` | `60` | Metadata refresh interval |
 | `HL_AGENT_KEY` | unset | OMS signing key |
 | `HL_AGENT_ADDRESS` | unset | Optional derived-address check |
 | `HL_JOURNAL_DIR` | unset | Optional journal directory |
 | `HL_STRATEGY_DRY_RUN` | enabled | Prevent live actions by default |
 
-Names can be finalized during implementation, but the feed must discover the complete HIP-3 universe from metadata rather than rely on a manually maintained allowlist.
+The feed must discover the complete active HIP-3 universe from metadata rather than rely on a manually maintained allowlist.
 
 ## 9. Delivery phases
 
@@ -201,7 +204,7 @@ Names can be finalized during implementation, but the feed must discover the com
 
 - Load `perpDexs` and per-DEX metadata.
 - Resolve `<dex>:<coin>` into an internal symbol and asset ID.
-- Include all eligible HIP-3 mids and contexts, not only a configured allowlist.
+- Include all eligible HIP-3 mids and contexts from the complete metadata universe; do not apply a manually configured allowlist.
 - Subscribe and persist `l2Book` and `trades` for every eligible HIP-3 instrument.
 - Add tests for multiple DEX indices, unknown symbols, delistings, and reconnect resubscription.
 

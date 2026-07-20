@@ -87,11 +87,12 @@ Keep these results separate in the acceptance record:
    a controlled network interruption. A deterministic pass or short startup
    smoke MUST NOT be relabeled as staging or production soak evidence.
 
-The repository does not claim that a production deployment or soak has been
-performed. Record the run ID, binary/configuration identity, UTC start/end,
-network, enabled sinks, evidence paths, and every intentional fault injection;
-leave deployment and soak fields explicitly “not run” until those observations
-exist.
+The repository has a recorded local production-style deployment and persistence
+run in [`docs/STATUS.md`](STATUS.md). The post-fix reconnect acknowledgement
+retry is deployed and current readiness is healthy. A longer uninterrupted
+post-fix soak remains an operational follow-up; every future run must record
+the binary/configuration identity, UTC start/end, network, enabled sinks,
+evidence paths, and intentional fault injections.
 
 ## Prerequisites and authorization
 
