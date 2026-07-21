@@ -8,7 +8,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -17,8 +19,10 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 mod projection;
+mod http_body;
 const REPLAY_MAX_ATTEMPTS: usize = 3;
 const REPLAY_RETRY_DELAY: Duration = Duration::from_millis(25);
+use http_body::{http_max_response_bytes, preview_error_body, read_bounded_text, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES};
 use projection::{project_event, ProjectionRow};
 
 pub const DEFAULT_DATABASE: &str = "hyperliquid";
@@ -56,7 +60,7 @@ pub struct ReplayBatchOutcome {
 }
 
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ClickHouseConfig {
     pub host: String,
     pub port: u16,
@@ -66,6 +70,22 @@ pub struct ClickHouseConfig {
     pub queue_capacity: usize,
     pub batch_size: usize,
     pub flush_interval: Duration,
+}
+
+impl fmt::Debug for ClickHouseConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClickHouseConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"[redacted]")
+            .field("database", &self.database)
+            .field("queue_capacity", &self.queue_capacity)
+            .field("batch_size", &self.batch_size)
+            .field("flush_interval", &self.flush_interval)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -124,7 +144,48 @@ pub fn parse_clickhouse_endpoint(
     if endpoint.path().is_empty() {
         endpoint.set_path("/");
     }
+    validate_clickhouse_endpoint(&endpoint)?;
     Ok(endpoint.to_string())
+}
+
+fn allow_private_egress() -> bool {
+    env::var("HL_ALLOW_PRIVATE_EGRESS")
+        .ok()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn validate_clickhouse_endpoint(endpoint: &Url) -> Result<(), ClickHouseConfigError> {
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        return Err(ClickHouseConfigError::InvalidSetting(
+            "CLICKHOUSE_HOST",
+            "must not contain embedded credentials",
+        ));
+    }
+    if allow_private_egress() {
+        return Ok(());
+    }
+    if let Some(host) = endpoint.host_str() {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_restricted_egress_ip(ip) {
+                return Err(ClickHouseConfigError::InvalidSetting(
+                    "CLICKHOUSE_HOST",
+                    "must not target a private or link-local address unless HL_ALLOW_PRIVATE_EGRESS=true",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_restricted_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 impl ClickHouseConfig {
@@ -218,6 +279,8 @@ struct SharedStats {
 pub enum ClickHouseError {
     #[error("ClickHouse HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("ClickHouse HTTP response body failed: {0}")]
+    HttpBody(String),
     #[error("ClickHouse returned HTTP {status}: {body}")]
     Server {
         status: reqwest::StatusCode,
@@ -281,7 +344,10 @@ pub struct ClickHouseWriter {
 
 impl ClickHouseWriter {
     pub async fn connect(config: ClickHouseConfig) -> Result<Self, ClickHouseError> {
-        let client = Client::builder().timeout(CLICKHOUSE_HTTP_TIMEOUT).build()?;
+        let client = Client::builder()
+            .timeout(CLICKHOUSE_HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let schema = include_str!("../schema.sql")
             .replace("`hyperliquid`", &format!("`{}`", config.database));
         for statement in schema
@@ -820,6 +886,12 @@ fn query_request(
         .body(Vec::<u8>::new())
 }
 
+async fn bounded_response_text(response: reqwest::Response) -> Result<String, ClickHouseError> {
+    read_bounded_text(response, http_max_response_bytes())
+        .await
+        .map_err(|error| ClickHouseError::HttpBody(error.to_string()))
+}
+
 async fn execute(
     client: &Client,
     config: &ClickHouseConfig,
@@ -829,9 +901,11 @@ async fn execute(
     if response.status().is_success() {
         Ok(())
     } else {
+        let status = response.status();
+        let body = bounded_response_text(response).await?;
         Err(ClickHouseError::Server {
-            status: response.status(),
-            body: response.text().await.unwrap_or_default(),
+            status,
+            body: preview_error_body(&body, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES),
         })
     }
 }
@@ -861,9 +935,11 @@ async fn insert_rows(
     if response.status().is_success() {
         Ok(())
     } else {
+        let status = response.status();
+        let body = bounded_response_text(response).await?;
         Err(ClickHouseError::Server {
-            status: response.status(),
-            body: response.text().await.unwrap_or_default(),
+            status,
+            body: preview_error_body(&body, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES),
         })
     }
 }
@@ -953,9 +1029,12 @@ async fn load_checkpoint(
     );
     let response = query_request(client, config, &query).send().await?;
     let status = response.status();
-    let body = response.text().await?;
+    let body = bounded_response_text(response).await?;
     if !status.is_success() {
-        return Err(ClickHouseError::Server { status, body });
+        return Err(ClickHouseError::Server {
+            status,
+            body: preview_error_body(&body, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES),
+        });
     }
     let Some(line) = body.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return Ok(None);
@@ -1179,9 +1258,31 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_redacts_clickhouse_password() {
+        let config = ClickHouseConfig {
+            host: "localhost".to_owned(),
+            port: 8123,
+            user: "default".to_owned(),
+            password: "super-secret".to_owned(),
+            database: "hyperliquid".to_owned(),
+            queue_capacity: 1,
+            batch_size: 1,
+            flush_interval: std::time::Duration::from_millis(1),
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("[redacted]"));
+        assert!(!rendered.contains("super-secret"));
+    }
+
+    #[test]
+    fn endpoint_parser_rejects_embedded_credentials() {
+        assert!(super::parse_clickhouse_endpoint("http://user:pass@127.0.0.1:8123", 8123).is_err());
+    }
+
+    #[test]
     fn query_request_has_fixed_length_empty_body() {
         let config = ClickHouseConfig {
-            host: "127.0.0.1".to_owned(),
+            host: "localhost".to_owned(),
             port: 8123,
             user: "default".to_owned(),
             password: String::new(),

@@ -19,6 +19,7 @@ Load configuration from the process environment with `FeedConfig::from_env()`.
 | `HL_JOURNAL_FLUSH_INTERVAL_MS` | `250` | Timed journal flush interval |
 | `HL_JOURNAL_FLUSH_BYTES` | `1048576` | Flush threshold |
 | `HL_TRADE_RING_CAPACITY` | `256` | Per-market retained trade count |
+| `HL_FANOUT_QUEUE_CAPACITY` | `4096` | Per-client TCP fanout queue depth |
 | `HL_HEARTBEAT_TIMEOUT_SECS` | `15` | Stale-event health threshold |
 | `HL_MAX_EVENT_AGE_SECS` | `30` | Maximum accepted event age |
 | `HL_RECONNECT_BACKOFF_MS` | `250` | Initial reconnect delay |
@@ -26,6 +27,22 @@ Load configuration from the process environment with `FeedConfig::from_env()`.
 | `HL_WS_REQUEST_INTERVAL_MS` | `50` | Minimum delay between WebSocket subscribe/unsubscribe requests |
 | `HL_WS_REQUEST_BURST` | `1` | Initial WebSocket request burst per connection |
 | `HL_FEED_LIVE` | `false` | Enable live WebSocket/runtime execution |
+
+### Security guardrails
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `HL_ALLOW_NON_LOOPBACK` | unset | Required `true` to bind `HL_FEED_HOST` or `HL_HEALTH_HOST` outside loopback (`0.0.0.0`, `::`, and non-loopback IPs are rejected otherwise) |
+| `HL_FEED_MAX_CONNECTIONS` | `256` | Maximum simultaneous feed TCP clients |
+| `HL_HEALTH_MAX_CONNECTIONS` | `32` | Maximum simultaneous health HTTP clients |
+| `HL_TCP_MAX_READ_FRAME_BYTES` | `1048576` | Inbound TCP request frame limit (`FeedServer` read path) |
+| `HL_TCP_MAX_WRITE_FRAME_BYTES` | `4194304` | Outbound TCP event frame limit (fanout / writer path) |
+| `HL_HTTP_MAX_RESPONSE_BYTES` | `16777216` | Maximum metadata and ClickHouse HTTP response bodies |
+| `HL_ALLOW_PRIVATE_EGRESS` | unset | Required `true` to use private/link-local literal IPs in live upstream or ClickHouse URLs |
+| `HL_DEBUG_WS_FRAMES` | unset | Set `true` to log truncated raw websocket frames on errors (default redacts) |
+
+When `HL_FEED_LIVE=true`, `HL_INFO_URL` must use `https://` and `HL_FEED_WS_URL`
+must use `wss://`. Upstream URLs must not embed credentials.
 
 | `CLICKHOUSE_HOST` | unset | Enables ClickHouse persistence; host or URL |
 | `CLICKHOUSE_PORT` | `8123` | ClickHouse port; `9000` automatically uses HTTP port `8123` |

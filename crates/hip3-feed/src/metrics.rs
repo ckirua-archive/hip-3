@@ -30,6 +30,10 @@ struct Counters {
     fanout_drops: AtomicU64,
     fanout_lag_ms: AtomicU64,
     max_fanout_lag_ms: AtomicU64,
+    feed_connections_active: AtomicU64,
+    feed_connections_rejected: AtomicU64,
+    health_connections_active: AtomicU64,
+    health_connections_rejected: AtomicU64,
 }
 
 /// Shared metrics handle. Every operation is synchronous and non-blocking.
@@ -62,6 +66,10 @@ pub struct MetricsSnapshot {
     /// Most recently observed fanout lag in milliseconds.
     pub fanout_lag_ms: u64,
     pub max_fanout_lag_ms: u64,
+    pub feed_connections_active: u64,
+    pub feed_connections_rejected: u64,
+    pub health_connections_active: u64,
+    pub health_connections_rejected: u64,
 }
 
 impl MetricsSnapshot {
@@ -89,6 +97,10 @@ impl MetricsSnapshot {
             ("fanout_drops_total", "Fanout drops"),
             ("fanout_lag_ms", "Most recent fanout lag in milliseconds"),
             ("max_fanout_lag_ms", "Maximum observed fanout lag in milliseconds"),
+            ("feed_connections_active", "Active feed TCP client connections"),
+            ("feed_connections_rejected_total", "Feed TCP connections rejected at admission"),
+            ("health_connections_active", "Active health HTTP client connections"),
+            ("health_connections_rejected_total", "Health HTTP connections rejected at admission"),
         ];
         let values = [
             self.decoded_events,
@@ -107,6 +119,10 @@ impl MetricsSnapshot {
             self.fanout_drops,
             self.fanout_lag_ms,
             self.max_fanout_lag_ms,
+            self.feed_connections_active,
+            self.feed_connections_rejected,
+            self.health_connections_active,
+            self.health_connections_rejected,
         ];
         for ((name, help), value) in METRICS.iter().zip(values) {
             let _ = writeln!(output, "# HELP hip3_feed_{name} {help}");
@@ -149,6 +165,10 @@ impl FeedMetrics {
             fanout_drops: load(&self.counters.fanout_drops),
             fanout_lag_ms: load(&self.counters.fanout_lag_ms),
             max_fanout_lag_ms: load(&self.counters.max_fanout_lag_ms),
+            feed_connections_active: load(&self.counters.feed_connections_active),
+            feed_connections_rejected: load(&self.counters.feed_connections_rejected),
+            health_connections_active: load(&self.counters.health_connections_active),
+            health_connections_rejected: load(&self.counters.health_connections_rejected),
         }
     }
 
@@ -213,6 +233,22 @@ impl FeedMetrics {
     }
     pub fn record_fanout_lag(&self, lag: Duration) { self.record_fanout_lag_ms(lag.as_millis().min(u64::MAX as u128) as u64); }
     pub fn set_fanout_lag_ms(&self, lag_ms: u64) { self.record_fanout_lag_ms(lag_ms); }
+
+    pub fn set_feed_connections_active(&self, active: u64) {
+        self.counters.feed_connections_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn record_feed_connection_rejected(&self) {
+        increment(&self.counters.feed_connections_rejected);
+    }
+
+    pub fn set_health_connections_active(&self, active: u64) {
+        self.counters.health_connections_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn record_health_connection_rejected(&self) {
+        increment(&self.counters.health_connections_rejected);
+    }
 }
 
 fn increment(counter: &AtomicU64) { counter.fetch_add(1, Ordering::Relaxed); }

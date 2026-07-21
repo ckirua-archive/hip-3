@@ -228,7 +228,7 @@ fn percent_decode(value: &str) -> String {
 
 fn config(port: u16) -> ClickHouseConfig {
     ClickHouseConfig {
-        host: "127.0.0.1".to_owned(),
+        host: "localhost".to_owned(),
         port,
         user: "fixture-user".to_owned(),
         password: "fixture-password".to_owned(),

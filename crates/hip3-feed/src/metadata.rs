@@ -1,4 +1,6 @@
 use crate::error::MetadataError;
+use crate::http_body::{read_bounded_text, preview_error_body, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES};
+use crate::security::http_max_response_bytes;
 use hip3_types::{MetadataSymbol, SymbolRegistry};
 use serde_json::{json, Map, Value};
 use std::{collections::{BTreeMap, BTreeSet}, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -53,6 +55,7 @@ impl HyperliquidInfoClient {
         }
         let client = reqwest::Client::builder()
             .timeout(METADATA_HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MetadataError::Transport(e.to_string()))?;
         Ok(Self { base_url: Arc::from(base_url), client })
@@ -73,8 +76,15 @@ impl InfoTransport for HyperliquidInfoClient {
             let response = self.client.post(self.base_url.as_ref()).timeout(METADATA_HTTP_TIMEOUT).json(&request.params()).send().await
                 .map_err(|e| MetadataError::Transport(e.to_string()))?;
             let status = response.status();
-            let body = response.text().await.map_err(|e| MetadataError::Transport(e.to_string()))?;
-            if !status.is_success() { return Err(MetadataError::HttpStatus { status: status.as_u16(), body }); }
+            let body = read_bounded_text(response, http_max_response_bytes())
+                .await
+                .map_err(|e| MetadataError::Transport(e.to_string()))?;
+            if !status.is_success() {
+                return Err(MetadataError::HttpStatus {
+                    status: status.as_u16(),
+                    body: preview_error_body(&body, DEFAULT_HTTP_ERROR_BODY_PREVIEW_BYTES),
+                });
+            }
             serde_json::from_str(&body).map_err(|e| MetadataError::Json { context: request.method().into(), source: e })
         })
     }

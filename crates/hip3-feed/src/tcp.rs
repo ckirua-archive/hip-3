@@ -8,17 +8,90 @@
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, ErrorKind};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Maximum payload accepted by the default frame helpers (64 MiB).
 pub const DEFAULT_MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
+/// Default inbound TCP request frame bound for feed servers (1 MiB).
+pub const DEFAULT_TCP_MAX_READ_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Default outbound TCP event frame bound for feed writers (4 MiB).
+pub const DEFAULT_TCP_MAX_WRITE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 /// Alias for [`DEFAULT_MAX_FRAME_LEN`] for callers that prefer a shorter name.
 pub const MAX_FRAME_LEN: usize = DEFAULT_MAX_FRAME_LEN;
 
 const LENGTH_PREFIX_LEN: usize = std::mem::size_of::<u32>();
 const WIRE_MAX_FRAME_LEN: usize = u32::MAX as usize;
+
+/// Default batch size before a hot-path writer flushes the TCP stream.
+pub const DEFAULT_FLUSH_FRAME_COUNT: u32 = 16;
+/// Default time budget before a hot-path writer flushes the TCP stream.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
+/// Default byte budget before a hot-path writer flushes the TCP stream.
+pub const DEFAULT_FLUSH_BYTE_BUDGET: usize = 64 * 1024;
+
+/// Tracks buffered frame writes for batched [`AsyncWrite::flush`] calls.
+#[derive(Clone, Debug)]
+pub struct FrameWriteBatch {
+    frames_since_flush: u32,
+    bytes_since_flush: usize,
+    last_flush: Instant,
+    flush_frame_count: u32,
+    flush_interval: Duration,
+    flush_byte_budget: usize,
+}
+
+impl Default for FrameWriteBatch {
+    fn default() -> Self { Self::new() }
+}
+
+impl FrameWriteBatch {
+    pub fn new() -> Self {
+        Self {
+            frames_since_flush: 0,
+            bytes_since_flush: 0,
+            last_flush: Instant::now(),
+            flush_frame_count: DEFAULT_FLUSH_FRAME_COUNT,
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            flush_byte_budget: DEFAULT_FLUSH_BYTE_BUDGET,
+        }
+    }
+
+    pub fn with_limits(
+        flush_frame_count: u32,
+        flush_interval: Duration,
+        flush_byte_budget: usize,
+    ) -> Self {
+        Self {
+            flush_frame_count: flush_frame_count.max(1),
+            flush_interval,
+            flush_byte_budget: flush_byte_budget.max(1),
+            ..Self::new()
+        }
+    }
+
+    pub fn should_flush(&self, force: bool) -> bool {
+        force
+            || self.frames_since_flush >= self.flush_frame_count
+            || self.bytes_since_flush >= self.flush_byte_budget
+            || self.last_flush.elapsed() >= self.flush_interval
+    }
+
+    pub fn record_frame(&mut self, frame_bytes: usize) {
+        self.frames_since_flush = self.frames_since_flush.saturating_add(1);
+        self.bytes_since_flush = self.bytes_since_flush.saturating_add(frame_bytes);
+    }
+
+    pub fn reset(&mut self) {
+        self.frames_since_flush = 0;
+        self.bytes_since_flush = 0;
+        self.last_flush = Instant::now();
+    }
+}
 
 /// Errors produced while encoding, decoding, or transporting a frame.
 #[derive(Debug, Error)]
@@ -146,6 +219,46 @@ where
         .transpose()
 }
 
+/// Writes one payload without flushing the stream.
+///
+/// Returns the number of wire bytes written for batch flush accounting.
+pub async fn write_frame_body<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    maximum: usize,
+) -> Result<usize, FrameError> {
+    validate_payload_len(payload.len(), maximum)?;
+    writer.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    Ok(LENGTH_PREFIX_LEN.saturating_add(payload.len()))
+}
+
+/// Flushes the stream when the batch budget is exhausted or `force` is set.
+pub async fn flush_frame_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    batch: &mut FrameWriteBatch,
+    force: bool,
+) -> Result<(), FrameError> {
+    if batch.should_flush(force) {
+        writer.flush().await?;
+        batch.reset();
+    }
+    Ok(())
+}
+
+/// Writes one payload, records it in `batch`, and flushes when the batch budget
+/// is exhausted. Use this on high-throughput client writer loops.
+pub async fn write_frame_batched<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    maximum: usize,
+    batch: &mut FrameWriteBatch,
+) -> Result<(), FrameError> {
+    let frame_bytes = write_frame_body(writer, payload, maximum).await?;
+    batch.record_frame(frame_bytes);
+    flush_frame_batch(writer, batch, false).await
+}
+
 /// Writes one payload and flushes the stream after the complete frame is sent.
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<(), FrameError> {
     write_frame_with_max(writer, payload, DEFAULT_MAX_FRAME_LEN).await
@@ -155,9 +268,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) 
 ///
 /// The payload length is checked before any bytes are written.
 pub async fn write_frame_with_max<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8], maximum: usize) -> Result<(), FrameError> {
-    validate_payload_len(payload.len(), maximum)?;
-    writer.write_all(&(payload.len() as u32).to_be_bytes()).await?;
-    writer.write_all(payload).await?;
+    write_frame_body(writer, payload, maximum).await?;
     writer.flush().await?;
     Ok(())
 }

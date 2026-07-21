@@ -100,6 +100,7 @@ pub struct FeedConfig {
     pub journal_flush_interval: Duration,
     pub journal_flush_bytes: usize,
     pub trade_ring_capacity: usize,
+    pub fanout_queue_capacity: usize,
     pub heartbeat_timeout: Duration,
     pub max_event_age: Duration,
     pub reconnect_backoff: ReconnectBackoff,
@@ -127,6 +128,7 @@ impl Default for FeedConfig {
             journal_flush_interval: Duration::from_millis(250),
             journal_flush_bytes: 1024 * 1024,
             trade_ring_capacity: 256,
+            fanout_queue_capacity: 4096,
             heartbeat_timeout: Duration::from_secs(15),
             max_event_age: Duration::from_secs(30),
             reconnect_backoff: ReconnectBackoff::default(),
@@ -156,6 +158,15 @@ impl FeedConfig {
         if let Some(value) = get("HL_JOURNAL_FLUSH_INTERVAL_MS", &["HL_JOURNAL_FLUSH_INTERVAL", "HIP3_JOURNAL_FLUSH_INTERVAL_MS"]) { config.journal_flush_interval = duration("HL_JOURNAL_FLUSH_INTERVAL_MS", value, DurationUnit::Milliseconds)?; }
         if let Some(value) = get("HL_JOURNAL_FLUSH_BYTES", &["HIP3_JOURNAL_FLUSH_BYTES"]) { config.journal_flush_bytes = positive_number("HL_JOURNAL_FLUSH_BYTES", value)?; }
         if let Some(value) = get("HL_TRADE_RING_CAPACITY", &["HIP3_TRADE_RING_CAPACITY"]) { config.trade_ring_capacity = positive_number("HL_TRADE_RING_CAPACITY", value)?; }
+        if let Some(value) = get("HL_FANOUT_QUEUE_CAPACITY", &["HIP3_FANOUT_QUEUE_CAPACITY"]) {
+            config.fanout_queue_capacity = positive_number("HL_FANOUT_QUEUE_CAPACITY", value)?;
+        } else if get("HL_TRADE_RING_CAPACITY", &["HIP3_TRADE_RING_CAPACITY"]).is_some() {
+            config.fanout_queue_capacity = config.trade_ring_capacity;
+            eprintln!(
+                "hip3-feed: HL_FANOUT_QUEUE_CAPACITY unset; using HL_TRADE_RING_CAPACITY={} for fanout queue (deprecated; set HL_FANOUT_QUEUE_CAPACITY explicitly)",
+                config.trade_ring_capacity
+            );
+        }
         if let Some(value) = get("HL_HEARTBEAT_TIMEOUT_SECS", &["HL_HEARTBEAT_THRESHOLD_SECS", "HIP3_HEARTBEAT_TIMEOUT_SECS"]) { config.heartbeat_timeout = seconds("HL_HEARTBEAT_TIMEOUT_SECS", value)?; }
         if let Some(value) = get("HL_MAX_EVENT_AGE_SECS", &["HL_EVENT_AGE_THRESHOLD_SECS", "HIP3_MAX_EVENT_AGE_SECS"]) { config.max_event_age = seconds("HL_MAX_EVENT_AGE_SECS", value)?; }
         if let Some(value) = get("HL_WS_REQUEST_INTERVAL_MS", &["HIP3_WS_REQUEST_INTERVAL_MS"]) { config.ws_request_min_interval = duration("HL_WS_REQUEST_INTERVAL_MS", value, DurationUnit::Milliseconds)?; }
@@ -164,6 +175,7 @@ impl FeedConfig {
         if let Some(value) = get("HL_RECONNECT_BACKOFF_MAX_MS", &["HIP3_RECONNECT_BACKOFF_MAX_MS"]) { config.reconnect_backoff.max = duration("HL_RECONNECT_BACKOFF_MAX_MS", value, DurationUnit::Milliseconds)?; }
         if config.reconnect_backoff.max < config.reconnect_backoff.initial { return Err(ConfigError::InvalidValue { key: "HL_RECONNECT_BACKOFF_MAX_MS", value: config.reconnect_backoff.max.as_millis().to_string(), expected: "at least the initial backoff" }); }
         if let Some(value) = get("HL_FEED_LIVE", &["HL_LIVE", "HIP3_FEED_LIVE"]) { config.live = boolean("HL_FEED_LIVE", value)?; }
+        config.validate_security()?;
         Ok(config)
     }
 

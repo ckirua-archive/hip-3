@@ -11,8 +11,9 @@ The listener is controlled by:
 - `HL_HEALTH_PORT` (alias `HIP3_HEALTH_PORT`), default `6003`
 
 The default loopback bind is intentional: metrics and operational state are not
-publicly exposed unless an operator explicitly chooses a non-loopback address.
-Do not put credentials or access tokens in these variables. The listener serves:
+publicly exposed unless an operator explicitly chooses a non-loopback address
+with `HL_ALLOW_NON_LOOPBACK=true`. Do not put credentials or access tokens in
+these variables. The listener serves:
 
 - `GET /metrics` — Prometheus text exposition (`200`)
 - `GET /healthz` — liveness (`200` while the HTTP server is running)
@@ -42,6 +43,10 @@ All metrics use the `hip3_feed_` prefix and have no market or credential labels:
 | `journal_queue_drops_total` | counter | Persistence queue drops |
 | `journal_writes_total` | counter | Journal writes (when reported by a sink) |
 | `fanout_drops_total` | counter | TCP fanout drops |
+| `feed_connections_active` | gauge | Active feed TCP clients |
+| `feed_connections_rejected_total` | counter | Feed TCP connections rejected at admission |
+| `health_connections_active` | gauge | Active health HTTP clients |
+| `health_connections_rejected_total` | counter | Health HTTP connections rejected at admission |
 | `fanout_lag_ms` / `max_fanout_lag_ms` | gauge | Current and lifetime maximum fanout lag |
 | `liveness` | gauge | Always `1` while the probe server is accepting requests |
 | `ready` | gauge | `1` when `/readyz` is successful |

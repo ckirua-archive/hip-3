@@ -11,7 +11,8 @@ use crate::protocol::{
     FeedResponseEnvelope, FeedStats, RequestValidationError,
 };
 use crate::runtime::PersistenceCounters;
-use crate::tcp::{self, FrameError, DEFAULT_MAX_FRAME_LEN};
+use crate::security::ConnectionAdmission;
+use crate::tcp::{self, FrameError, FrameWriteBatch, DEFAULT_MAX_FRAME_LEN, DEFAULT_TCP_MAX_READ_FRAME_BYTES};
 use hip3_types::{FeedChannel, FeedEvent, MarketKey, SubscriptionKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -56,14 +57,17 @@ struct ServerState {
 #[derive(Clone)]
 pub struct FeedServer {
     state: Arc<ServerState>,
-    max_frame_len: usize,
+    max_read_frame_len: usize,
+    max_write_frame_len: usize,
+    connection_admission: Option<Arc<ConnectionAdmission>>,
 }
 
 impl fmt::Debug for FeedServer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FeedServer")
-            .field("max_frame_len", &self.max_frame_len)
+            .field("max_read_frame_len", &self.max_read_frame_len)
+            .field("max_write_frame_len", &self.max_write_frame_len)
             .field("fanout", &self.state.fanout)
             .finish()
     }
@@ -72,13 +76,15 @@ impl fmt::Debug for FeedServer {
 impl FeedServer {
     /// Construct a server from an owned core.
     pub fn new(core: FeedCore, fanout: FeedEventFanout) -> Self {
-        let max_frame_len = fanout.max_frame_len();
-        Self::shared(Arc::new(RwLock::new(core)), fanout).with_max_frame_len(max_frame_len)
+        let max_write_frame_len = fanout.max_frame_len();
+        Self::shared(Arc::new(RwLock::new(core)), fanout)
+            .with_write_frame_len(max_write_frame_len)
     }
 
     /// Construct a server sharing a core with the ingestion side of the feed.
     pub fn shared(core: Arc<RwLock<FeedCore>>, fanout: FeedEventFanout) -> Self {
-        let max_frame_len = fanout.max_frame_len();
+        let max_write_frame_len = fanout.max_frame_len();
+        let fanout = fanout.with_feed_frame_wire_format();
         Self {
             state: Arc::new(ServerState {
                 core,
@@ -87,13 +93,34 @@ impl FeedServer {
                 decode_errors: AtomicU64::new(0),
                 persistence: PersistenceCounters::default(),
             }),
-            max_frame_len,
+            max_read_frame_len: DEFAULT_TCP_MAX_READ_FRAME_BYTES,
+            max_write_frame_len,
+            connection_admission: None,
         }
     }
 
-    /// Set an explicit wire frame bound.
+    /// Set an explicit inbound wire frame bound.
+    pub fn with_read_frame_len(mut self, max_read_frame_len: usize) -> Self {
+        self.max_read_frame_len = max_read_frame_len.min(u32::MAX as usize).max(1);
+        self
+    }
+
+    /// Set an explicit outbound wire frame bound.
+    pub fn with_write_frame_len(mut self, max_write_frame_len: usize) -> Self {
+        self.max_write_frame_len = max_write_frame_len.min(u32::MAX as usize).max(1);
+        self
+    }
+
+    /// Backwards-compatible alias that sets both read and write bounds.
     pub fn with_max_frame_len(mut self, max_frame_len: usize) -> Self {
-        self.max_frame_len = max_frame_len.min(u32::MAX as usize).max(1);
+        let bound = max_frame_len.min(u32::MAX as usize).max(1);
+        self.max_read_frame_len = bound;
+        self.max_write_frame_len = bound;
+        self
+    }
+
+    pub fn with_connection_admission(mut self, admission: Arc<ConnectionAdmission>) -> Self {
+        self.connection_admission = Some(admission);
         self
     }
 
@@ -140,9 +167,20 @@ impl FeedServer {
         loop {
             let (stream, _) = listener.accept().await?;
             let server = self.clone();
-            tokio::spawn(async move {
-                let _ = server.handle_connection(stream).await;
-            });
+            if let Some(admission) = server.connection_admission.as_ref() {
+                let Some(_guard) = admission.try_admit() else {
+                    drop(stream);
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _guard = _guard;
+                    let _ = server.handle_connection(stream).await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    let _ = server.handle_connection(stream).await;
+                });
+            }
         }
     }
 
@@ -156,11 +194,17 @@ impl FeedServer {
         self.state.subscriptions.lock().await.insert(client_id, BTreeSet::new());
 
         let (response_tx, response_rx) = mpsc::channel(RESPONSE_QUEUE_CAPACITY);
-        let max_frame_len = self.max_frame_len;
-        let writer_task = tokio::spawn(write_client_frames(events, response_rx, writer, max_frame_len));
+        let max_read_frame_len = self.max_read_frame_len;
+        let max_write_frame_len = self.max_write_frame_len;
+        let writer_task = tokio::spawn(write_client_frames(
+            events,
+            response_rx,
+            writer,
+            max_write_frame_len,
+        ));
 
         let result = loop {
-            let frame = match tcp::read_frame_with_max(&mut reader, max_frame_len).await {
+            let frame = match tcp::read_frame_with_max(&mut reader, max_read_frame_len).await {
                 Ok(Some(payload)) => payload,
                 Ok(None) => break Ok(()),
                 Err(error) => {
@@ -202,12 +246,24 @@ impl FeedServer {
     /// Apply an event to current state and publish it without ever waiting for
     /// a client queue.  A lagging client is counted by the fanout and skipped.
     pub async fn ingest(&self, event: FeedEvent) -> Result<ApplyResult, FeedCoreError> {
-        let applied = self.state.core.write().await.apply(event.clone())?;
-        let subscriptions = self.state.subscriptions.lock().await;
-        for client_id in subscriptions.iter().filter_map(|(id, keys)| {
-            event_matches(&event, keys).then_some(*id)
-        }) {
-            let _ = self.state.fanout.try_publish_to(client_id, &event);
+        let targets: Vec<u64> = {
+            let subscriptions = self.state.subscriptions.lock().await;
+            subscriptions
+                .iter()
+                .filter_map(|(client_id, keys)| event_matches(&event, keys).then_some(*client_id))
+                .collect()
+        };
+        let encoded = if targets.is_empty() {
+            None
+        } else {
+            self.state.fanout.encode_event(&event).ok()
+        };
+        let applied = self.state.core.write().await.apply(event)?;
+        if let Some(encoded) = encoded {
+            self.state.fanout.note_publication();
+            for client_id in targets {
+                let _ = self.state.fanout.try_publish_encoded_to(client_id, encoded.clone());
+            }
         }
         Ok(applied)
     }
@@ -365,13 +421,7 @@ impl FeedTcpServer {
     pub fn fanout(&self) -> FeedEventFanout { self.server.fanout() }
 
     pub async fn serve(self) -> Result<(), FeedServerError> {
-        loop {
-            let (stream, _) = self.listener.accept().await?;
-            let server = self.server.clone();
-            tokio::spawn(async move {
-                let _ = server.handle_connection(stream).await;
-            });
-        }
+        self.server.serve(self.listener).await
     }
 
     pub async fn handle_connection<S>(&self, stream: S) -> Result<(), FeedServerError>
@@ -442,27 +492,47 @@ async fn write_client_frames<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    let mut batch = FrameWriteBatch::new();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(event) => {
-                    let event = tcp::decode_named::<FeedEvent>(event.payload())?;
-                    tcp::write_named_with_max(&mut writer, &FeedFrame::Event(event), maximum).await?;
+                    write_preencoded_frame(&mut writer, event.payload(), maximum, &mut batch).await?;
                 }
-                None => return Ok(()),
+                None => {
+                    tcp::flush_frame_batch(&mut writer, &mut batch, true).await?;
+                    return Ok(());
+                }
             },
             response = responses.recv() => match response {
-                Some(response) => tcp::write_named_with_max(&mut writer, &response, maximum).await?,
+                Some(response) => {
+                    tcp::write_named_with_max(&mut writer, &response, maximum).await?;
+                    batch.reset();
+                }
                 None => {
                     while let Some(event) = events.recv().await {
-                        let event = tcp::decode_named::<FeedEvent>(event.payload())?;
-                        tcp::write_named_with_max(&mut writer, &FeedFrame::Event(event), maximum).await?;
+                        write_preencoded_frame(&mut writer, event.payload(), maximum, &mut batch).await?;
                     }
+                    tcp::flush_frame_batch(&mut writer, &mut batch, true).await?;
                     return Ok(());
                 }
             },
         }
     }
+}
+
+async fn write_preencoded_frame<W>(
+    writer: &mut W,
+    payload: &[u8],
+    maximum: usize,
+    batch: &mut FrameWriteBatch,
+) -> Result<(), FeedServerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    tcp::write_frame_batched(writer, payload, maximum, batch)
+        .await
+        .map_err(FeedServerError::Frame)
 }
 
 /// Compatibility aliases for error naming used by composition roots.

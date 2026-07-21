@@ -16,7 +16,8 @@ use thiserror::Error;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
-use crate::tcp::{self, FrameError, DEFAULT_MAX_FRAME_LEN};
+use crate::protocol::FeedFrame;
+use crate::tcp::{self, FrameError, FrameWriteBatch, DEFAULT_MAX_FRAME_LEN};
 
 /// Stable identifier assigned to a registered client.
 pub type ClientId = u64;
@@ -165,6 +166,16 @@ struct ClientSlot {
     counters: Arc<ClientCounters>,
 }
 
+/// MessagePack layout stored in each client's queue before TCP framing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FanoutWireFormat {
+    /// Raw [`FeedEvent`] named MessagePack (legacy hip3-feed TCP clients).
+    #[default]
+    EventPayload,
+    /// [`FeedFrame::Event`] wrapper used by [`crate::FeedServer`].
+    FeedFrameEvent,
+}
+
 struct FanoutInner {
     clients: Mutex<BTreeMap<ClientId, ClientSlot>>,
     next_client_id: AtomicU64,
@@ -183,6 +194,7 @@ pub struct FeedEventFanout {
     inner: Arc<FanoutInner>,
     queue_capacity: usize,
     max_frame_len: usize,
+    wire_format: FanoutWireFormat,
 }
 
 impl fmt::Debug for FeedEventFanout {
@@ -191,6 +203,7 @@ impl fmt::Debug for FeedEventFanout {
             .debug_struct("FeedEventFanout")
             .field("queue_capacity", &self.queue_capacity)
             .field("max_frame_len", &self.max_frame_len)
+            .field("wire_format", &self.wire_format)
             .field("stats", &self.stats())
             .finish()
     }
@@ -222,8 +235,18 @@ impl FeedEventFanout {
             }),
             queue_capacity: queue_capacity.max(1),
             max_frame_len,
+            wire_format: FanoutWireFormat::default(),
         }
     }
+
+    /// Store [`FeedFrame::Event`] payloads for [`crate::FeedServer`] clients.
+    pub fn with_feed_frame_wire_format(mut self) -> Self {
+        self.wire_format = FanoutWireFormat::FeedFrameEvent;
+        self
+    }
+
+    /// Active queue payload layout.
+    pub fn wire_format(&self) -> FanoutWireFormat { self.wire_format }
 
     /// Maximum number of queued events for each client.
     pub fn capacity(&self) -> usize { self.queue_capacity }
@@ -280,27 +303,67 @@ impl FeedEventFanout {
 
     /// Publish one normalized event without waiting for any client.
     pub fn try_publish(&self, event: &FeedEvent) -> Result<PublishReport, FanoutError> {
-        let payload = self.encode_payload(event)?;
-        let sequence = self.inner.next_sequence.fetch_add(1, Ordering::Relaxed);
-        let event = ClientEvent { sequence, payload: Bytes::from(payload) };
+        let encoded = self.encode_event(event)?;
         self.inner.published.fetch_add(1, Ordering::Relaxed);
-        Ok(self.publish_encoded(event, None))
+        Ok(self.try_publish_encoded(encoded, None))
     }
 
     /// Alias accepting an owned event without retaining it.
-    pub fn try_publish_event(&self, event: FeedEvent) -> Result<PublishReport, FanoutError> { self.try_publish(&event) }
+    pub fn try_publish_event(&self, event: FeedEvent) -> Result<PublishReport, FanoutError> {
+        self.try_publish(&event)
+    }
+
+    /// Encode one event once for later nonblocking publication.
+    pub fn encode_event(&self, event: &FeedEvent) -> Result<ClientEvent, FanoutError> {
+        let payload = self.encode_payload(event)?;
+        let sequence = self.inner.next_sequence.fetch_add(1, Ordering::Relaxed);
+        Ok(ClientEvent { sequence, payload: Bytes::from(payload) })
+    }
+
+    /// Publish a pre-encoded event without re-serializing its payload.
+    pub fn try_publish_encoded(
+        &self,
+        event: ClientEvent,
+        only: Option<ClientId>,
+    ) -> PublishReport {
+        self.publish_encoded(event, only)
+    }
 
     /// Publish one event only to a specific client without waiting.
     pub fn try_publish_to(&self, client_id: ClientId, event: &FeedEvent) -> Result<bool, FanoutError> {
-        let payload = self.encode_payload(event)?;
-        let sequence = self.inner.next_sequence.fetch_add(1, Ordering::Relaxed);
-        let event = ClientEvent { sequence, payload: Bytes::from(payload) };
-        let report = self.publish_encoded(event, Some(client_id));
-        let clients = self.inner.clients.lock().expect("feed fanout client mutex poisoned");
-        if !clients.contains_key(&client_id) {
+        if !self
+            .inner
+            .clients
+            .lock()
+            .expect("feed fanout client mutex poisoned")
+            .contains_key(&client_id)
+        {
             return Err(FanoutError::ClientNotFound(client_id));
         }
+        let encoded = self.encode_event(event)?;
+        self.inner.published.fetch_add(1, Ordering::Relaxed);
+        let report = self.publish_encoded(encoded, Some(client_id));
         Ok(report.delivered == 1)
+    }
+
+    /// Publish a pre-encoded event to one client without re-serializing.
+    pub fn try_publish_encoded_to(&self, client_id: ClientId, event: ClientEvent) -> Result<bool, FanoutError> {
+        if !self
+            .inner
+            .clients
+            .lock()
+            .expect("feed fanout client mutex poisoned")
+            .contains_key(&client_id)
+        {
+            return Err(FanoutError::ClientNotFound(client_id));
+        }
+        let report = self.publish_encoded(event, Some(client_id));
+        Ok(report.delivered == 1)
+    }
+
+    /// Record one logical publication for aggregate fanout counters.
+    pub fn note_publication(&self) {
+        self.inner.published.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Current aggregate counters, including queue drops caused by lagging
@@ -347,7 +410,11 @@ impl FeedEventFanout {
         let events = hook.snapshot(client_id);
         let mut accepted = 0;
         for event in events {
-            if self.try_publish_to(client_id, &event)? { accepted += 1; }
+            let encoded = self.encode_event(&event)?;
+            self.inner.published.fetch_add(1, Ordering::Relaxed);
+            if self.try_publish_encoded_to(client_id, encoded)? {
+                accepted += 1;
+            }
         }
         Ok(accepted)
     }
@@ -358,7 +425,12 @@ impl FeedEventFanout {
     }
 
     fn encode_payload(&self, event: &FeedEvent) -> Result<Vec<u8>, FanoutError> {
-        let payload = rmp_serde::to_vec_named(event).map_err(FanoutError::Encode)?;
+        let payload = match self.wire_format {
+            FanoutWireFormat::EventPayload => rmp_serde::to_vec_named(event).map_err(FanoutError::Encode)?,
+            FanoutWireFormat::FeedFrameEvent => {
+                rmp_serde::to_vec_named(&FeedFrame::Event(event.clone())).map_err(FanoutError::Encode)?
+            }
+        };
         if payload.is_empty() { return Err(FanoutError::EmptyPayload); }
         let maximum = self.max_frame_len.min(u32::MAX as usize);
         if payload.len() > maximum { return Err(FanoutError::FrameTooLarge { length: payload.len(), maximum }); }
@@ -460,34 +532,42 @@ impl ClientReceiver {
 /// Drain one client and write each payload using the existing TCP framing
 /// helpers. The writer is generic over any `AsyncWrite`, so this boundary does
 /// not create sockets or impose a listener/protocol implementation.
-pub async fn writer_loop<W>(mut client: ClientReceiver, mut writer: W) -> Result<WriterStats, ClientError>
+pub async fn writer_loop<W>(client: ClientReceiver, writer: W) -> Result<WriterStats, ClientError>
 where
     W: AsyncWrite + Unpin,
 {
-    let client_id = client.id();
-    let mut written: u64 = 0;
-    while let Some(event) = client.recv().await {
-        tcp::write_frame_with_max(&mut writer, event.payload(), client.max_frame_len)
-            .await
-            .map_err(|source| ClientError::Write { client_id, source })?;
-        written = written.saturating_add(1);
-    }
-    Ok(WriterStats { client_id, written })
+    let maximum = client.max_frame_len;
+    writer_loop_with_batch(client, writer, maximum, FrameWriteBatch::new()).await
 }
 
 /// Writer-loop alias with an explicit frame bound.
-pub async fn writer_loop_with_max<W>(mut client: ClientReceiver, mut writer: W, maximum: usize) -> Result<WriterStats, ClientError>
+pub async fn writer_loop_with_max<W>(client: ClientReceiver, writer: W, maximum: usize) -> Result<WriterStats, ClientError>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer_loop_with_batch(client, writer, maximum, FrameWriteBatch::new()).await
+}
+
+async fn writer_loop_with_batch<W>(
+    mut client: ClientReceiver,
+    mut writer: W,
+    maximum: usize,
+    mut batch: FrameWriteBatch,
+) -> Result<WriterStats, ClientError>
 where
     W: AsyncWrite + Unpin,
 {
     let client_id = client.id();
     let mut written: u64 = 0;
     while let Some(event) = client.recv().await {
-        tcp::write_frame_with_max(&mut writer, event.payload(), maximum)
+        tcp::write_frame_batched(&mut writer, event.payload(), maximum, &mut batch)
             .await
             .map_err(|source| ClientError::Write { client_id, source })?;
         written = written.saturating_add(1);
     }
+    tcp::flush_frame_batch(&mut writer, &mut batch, true)
+        .await
+        .map_err(|source| ClientError::Write { client_id, source })?;
     Ok(WriterStats { client_id, written })
 }
 

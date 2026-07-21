@@ -282,11 +282,11 @@ impl FeedRuntime {
     /// Applies one normalized event and submits its timestamp-preserving
     /// [`JournalRecord`] without waiting for disk I/O.
     pub fn ingest(&mut self, event: FeedEvent) -> Result<FeedIngestResult, FeedRuntimeError> {
-        let apply = self.core.apply(event.clone())?;
         let mut persistence = PersistenceEnqueueReport::default();
         if let Some(sink) = &self.journal {
-            persistence.outcomes = sink.try_enqueue_outcomes(JournalRecord::from_event(event));
+            persistence.outcomes = sink.try_enqueue_outcomes(JournalRecord::from_event(event.clone()));
         }
+        let apply = self.core.apply(event)?;
         self.persistence.record(&persistence);
         let journal = match persistence.outcomes.first().map(|item| &item.outcome) {
             Some(JournalEnqueueResult::Enqueued) => JournalEnqueueResult::Enqueued,

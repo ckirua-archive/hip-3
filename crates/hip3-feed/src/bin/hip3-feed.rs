@@ -1,10 +1,12 @@
 use hip3_clickhouse::{ClickHouseConfig, ClickHouseConfigError, ClickHouseError, ClickHouseWriter};
 use hip3_journal::{EnqueueError, JournalConfig, JournalError, JournalWriter, QueueStats, StreamId};
 use hip3_feed::{
-    normalize_frame, ClientError, EventTimestamps, FanoutError, FeedConfig, FeedEventFanout,
-    FeedHealthMonitor, FeedMetrics, FeedRuntime, FeedRuntimeError, HealthObservation,
-    HealthSnapshot, JournalEnqueueResult, JournalSink, MarketTimestamps, MetadataDiscovery, MetadataError,
-    NormalizeError, Normalized, ReadinessState, SinkEnqueueOutcome,
+    normalize_frame, allow_non_loopback_bind, ClientError, ConnectionAdmission, EventTimestamps,
+    FanoutError, FeedConfig, FeedEventFanout, FeedHealthMonitor, FeedMetrics, FeedRuntime,
+    FeedRuntimeError, HealthObservation, HealthSnapshot, is_loopback_bind_host, JournalEnqueueResult,
+    JournalSink, MarketTimestamps, MetadataDiscovery, MetadataError, NormalizeError, Normalized,
+    ReadinessState, sanitize_ws_frame, SinkEnqueueOutcome, tcp_max_read_frame_bytes,
+    tcp_max_write_frame_bytes,
 };
 use hip3_feed_ws::{
     encode_subscription_request, LiveWebSocketConfig, LiveWebSocketEvent, LiveWebSocketRunner,
@@ -277,10 +279,10 @@ fn safe_error(error: impl std::fmt::Display) -> String {
 }
 
 fn health_bind_addr() -> Result<SocketAddr, StartupError> {
-
     let host = env::var("HL_HEALTH_HOST")
         .or_else(|_| env::var("HIP3_HEALTH_HOST"))
         .unwrap_or_else(|_| "127.0.0.1".to_owned());
+    hip3_feed::validate_bind_host("HL_HEALTH_HOST", &host).map_err(StartupError::Config)?;
     let port = env::var("HL_HEALTH_PORT")
         .or_else(|_| env::var("HIP3_HEALTH_PORT"))
         .unwrap_or_else(|_| "6003".to_owned());
@@ -289,20 +291,42 @@ fn health_bind_addr() -> Result<SocketAddr, StartupError> {
         .map_err(|error| StartupError::ObservabilityConfig(format!("{host}:{port}: {error}")))
 }
 
+struct ObservabilityServerState {
+    inner: ObservabilityState,
+    admission: Arc<ConnectionAdmission>,
+}
+
 async fn observability_server(
     listener: TcpListener,
-    state: ObservabilityState,
+    state: ObservabilityServerState,
     mut shutdown: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let state = state.clone();
+                let Some(guard) = state.admission.try_admit() else {
+                    state.inner.metrics.record_health_connection_rejected();
+                    drop(stream);
+                    continue;
+                };
+                state
+                    .inner
+                    .metrics
+                    .set_health_connections_active(state.admission.active() as u64);
+                let client_state = ObservabilityServerState {
+                    inner: state.inner.clone(),
+                    admission: Arc::clone(&state.admission),
+                };
+                let serve_state = client_state.inner.clone();
+                let metrics = client_state.inner.metrics.clone();
+                let admission = Arc::clone(&client_state.admission);
                 tokio::spawn(async move {
-                    if let Err(error) = serve_observability(stream, state).await {
+                    let _guard = guard;
+                    if let Err(error) = serve_observability(stream, serve_state).await {
                         structured_log("warn", "observability_request_failed", json!({"error": safe_error(&error)}));
                     }
+                    metrics.set_health_connections_active(admission.active() as u64);
                 });
             }
             _ = &mut shutdown => break,
@@ -376,16 +400,47 @@ async fn main() {
 
 async fn run() -> Result<(), StartupError> {
     let config = FeedConfig::from_env()?;
+    if allow_non_loopback_bind()
+        && (!is_loopback_bind_host(&config.listen_host)
+            || !is_loopback_bind_host(
+                &env::var("HL_HEALTH_HOST")
+                    .or_else(|_| env::var("HIP3_HEALTH_HOST"))
+                    .unwrap_or_else(|_| "127.0.0.1".to_owned()),
+            ))
+    {
+        structured_log(
+            "warn",
+            "non_loopback_bind_enabled",
+            json!({
+                "feed_host": config.listen_host,
+                "health_host": env::var("HL_HEALTH_HOST").or_else(|_| env::var("HIP3_HEALTH_HOST")).unwrap_or_else(|_| "127.0.0.1".to_owned()),
+            }),
+        );
+    }
     let observability = ObservabilityState::new();
     let health_addr = health_bind_addr()?;
     let health_listener = TcpListener::bind(health_addr).await?;
+    let health_admission = ConnectionAdmission::new(hip3_feed::health_max_connections());
     structured_log(
         "info",
         "startup",
-        json!({"network": config.network.to_string(), "live": config.live, "tcp_host": config.listen_host, "tcp_port": config.listen_port, "health_addr": health_addr.to_string()}),
+        json!({
+            "network": config.network.to_string(),
+            "live": config.live,
+            "tcp_host": config.listen_host,
+            "tcp_port": config.listen_port,
+            "health_addr": health_addr.to_string(),
+            "tcp_max_read_frame_bytes": tcp_max_read_frame_bytes(),
+            "tcp_max_write_frame_bytes": tcp_max_write_frame_bytes(),
+            "feed_max_connections": hip3_feed::feed_max_connections(),
+            "health_max_connections": hip3_feed::health_max_connections(),
+        }),
     );
     let (health_shutdown_tx, health_shutdown_rx) = oneshot::channel();
-    let health_state = observability.clone();
+    let health_state = ObservabilityServerState {
+        inner: observability.clone(),
+        admission: Arc::clone(&health_admission),
+    };
     let health_task = tokio::spawn(async move {
         observability_server(health_listener, health_state, health_shutdown_rx).await
     });
@@ -465,7 +520,10 @@ async fn run() -> Result<(), StartupError> {
         runtime.set_journal_sink(Some(Arc::new(CompositeSink(sinks))));
     }
 
-    let fanout = FeedEventFanout::new(config.trade_ring_capacity);
+    let fanout = FeedEventFanout::with_config(
+        config.fanout_queue_capacity,
+        tcp_max_write_frame_bytes(),
+    );
     let initial_symbols = hip3_types::FeedEvent::SymbolsSnapshot {
         snapshot: runtime.registry_snapshot(),
         received_at_ms: now_ms(),
@@ -484,9 +542,20 @@ async fn run() -> Result<(), StartupError> {
     structured_log("info", "tcp_listening", json!({"address": listener.local_addr()?.to_string()}));
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_fanout = fanout.clone();
+    let feed_admission = ConnectionAdmission::new(hip3_feed::feed_max_connections());
     observability.request_health_publication();
-    let server_task =
-        tokio::spawn(async move { tcp_server(listener, server_fanout, shutdown_rx).await });
+    let server_metrics = observability.metrics.clone();
+    let server_task = tokio::spawn(async move {
+        tcp_server(
+            listener,
+            server_fanout,
+            shutdown_rx,
+            feed_admission,
+            server_metrics,
+            tcp_max_write_frame_bytes(),
+        )
+        .await
+    });
     let result = if config.live {
         run_live(
             &config,
@@ -648,7 +717,7 @@ struct InitialSubscriptionFailureContext<'a> {
 }
 
 fn log_initial_subscription_failure(context: InitialSubscriptionFailureContext<'_>) {
-    let raw = context.raw.map(bounded_initial_diagnostic);
+    let raw = context.raw.map(sanitize_ws_frame);
     let close = context.close.map(initial_close_detail);
     eprintln!(
         "hip3-feed: {:?} initial subscription failure phase={} index={}/{} key={:?} error={}; raw={:?} close={:?}",
@@ -904,7 +973,8 @@ fn log_inbound_websocket_error(
         .and_then(serde_json::Value::as_str);
     let key = (channel == Some("subscriptionResponse")).then(|| ack_key(&raw)).flatten();
     eprintln!(
-        "hip3-feed: {slot:?} websocket transport/decode error: {error}; channel={channel:?} key={key:?} raw={raw:?}"
+        "hip3-feed: {slot:?} websocket transport/decode error: {error}; channel={channel:?} key={key:?} frame={}",
+        sanitize_ws_frame(&raw),
     );
 }
 
@@ -968,10 +1038,11 @@ fn process_subscription_frame(
             })
             .unwrap_or_else(|| "subscription rejected".to_owned());
         eprintln!(
-            "hip3-feed: {slot:?} subscriptionResponse rejected method={} key={:?} reason={} raw={raw}",
+            "hip3-feed: {slot:?} subscriptionResponse rejected method={} key={:?} reason={} frame={}",
             method.unwrap_or("<missing>"),
             key,
-            reason
+            bounded_initial_diagnostic(&reason),
+            sanitize_ws_frame(&raw),
         );
         if method == Some("subscribe") {
             if let Some(key) = key.filter(|key| context.desired.contains(key)) {
@@ -1595,20 +1666,15 @@ async fn process_frame(
             );
             observability.health_publication.mark_subscriptions_changed();
         }
-        let ingest = runtime.ingest(event.clone())?;
+        let encoded = fanout.encode_event(&event)?;
+        let ingest = runtime.ingest(event)?;
         observability.metrics.record_journal_writes(ingest.persistence.accepted_count());
         observability.metrics.record_journal_queue_drops(ingest.persistence.dropped_count());
-        match fanout.try_publish(&event) {
-            Ok(report) => {
-                let dropped = report.dropped() as u64;
-                if dropped > 0 {
-                    observability.metrics.record_fanout_drops(dropped);
-                }
-            }
-            Err(error) => {
-                observability.metrics.record_fanout_drop();
-                return Err(error.into());
-            }
+        fanout.note_publication();
+        let report = fanout.try_publish_encoded(encoded, None);
+        let dropped = report.dropped() as u64;
+        if dropped > 0 {
+            observability.metrics.record_fanout_drops(dropped);
         }
     }
     publish_health(observability, runtime, fanout, subscriptions, timestamps, monitor).await;
@@ -1620,15 +1686,30 @@ async fn tcp_server(
     listener: TcpListener,
     fanout: FeedEventFanout,
     mut shutdown: oneshot::Receiver<()>,
+    admission: Arc<ConnectionAdmission>,
+    metrics: FeedMetrics,
+    max_write_frame_bytes: usize,
 ) -> io::Result<()> {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
+                let Some(guard) = admission.try_admit() else {
+                    metrics.record_feed_connection_rejected();
+                    drop(stream);
+                    continue;
+                };
+                metrics.set_feed_connections_active(admission.active() as u64);
                 eprintln!("hip3-feed: TCP client connected {peer}");
                 let client_fanout = fanout.clone();
-                clients.spawn(async move { serve_client(stream, client_fanout).await });
+                let client_metrics = metrics.clone();
+                let client_admission = Arc::clone(&admission);
+                clients.spawn(async move {
+                    let _guard = guard;
+                    serve_client(stream, client_fanout, max_write_frame_bytes).await;
+                    client_metrics.set_feed_connections_active(client_admission.active() as u64);
+                });
             }
             _ = &mut shutdown => break,
         }
@@ -1638,12 +1719,12 @@ async fn tcp_server(
     Ok(())
 }
 
-async fn serve_client(stream: TcpStream, fanout: FeedEventFanout) {
+async fn serve_client(stream: TcpStream, fanout: FeedEventFanout, max_write_frame_bytes: usize) {
     let (client_id, receiver) = fanout.register();
     if let Err(error) = fanout.request_snapshot(client_id) {
         eprintln!("hip3-feed: TCP client {client_id} snapshot unavailable: {error}");
     }
-    let result = hip3_feed::writer_loop(receiver, stream).await;
+    let result = hip3_feed::writer_loop_with_max(receiver, stream, max_write_frame_bytes).await;
     fanout.remove_client(client_id);
     match result {
         Ok(stats) => eprintln!(
