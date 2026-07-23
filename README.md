@@ -1,6 +1,10 @@
-# HIP-3
-HIP-3 Low Latency Engine for Hyperliquid
-# Runtime configuration
+# hip-3 (archived)
 
-See [`docs/FEED_RUNTIME.md`](docs/FEED_RUNTIME.md) for environment settings and [`deploy/`](deploy/) for deployment placeholders.
-See [`docs/STATUS.md`](docs/STATUS.md) for the current implementation status, verification evidence, and production gaps.
+**This repository is archived.** Active development moved to the multi-binary monorepo:
+
+**https://github.com/arathi-mercat/feed-rs**
+
+Build and run `hip3-feed` from `feed-rs` (`crates/hip3-*`, `deploy/hip3/`). Ports remain `6002` (TCP) / `6003` (health); ClickHouse database `hyperliquid`; env prefix `HL_`.
+
+Do not open new feature PRs here.
+
